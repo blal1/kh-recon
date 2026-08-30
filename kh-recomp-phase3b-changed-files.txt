@@ -1,0 +1,12 @@
+CMakeLists.txt
+VALIDATION_PHASE3B.txt
+docs/IMPLEMENTATION_PROGRESS.md
+docs/WIDESCREEN.md
+gbarecomp/src/runtime/runtime.cpp
+gbarecomp/src/runtime/runtime.h
+src/kh_widescreen.cpp
+src/kh_widescreen.h
+src/main.cpp
+tests/kh_widescreen_profile_test.cpp
+tools/analyze_widescreen_profile.py
+kh-recomp-phase3b-changed-files.txt

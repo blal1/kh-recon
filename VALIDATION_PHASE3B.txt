@@ -1,0 +1,64 @@
+KHRecomp Phase 3B validation — 2026-08-05
+
+Scope
+-----
+Default-off expanded-view scene profiling. No BIOS behavior, generated guest
+code, camera, tile streaming, object placement or native 240x160 rendering was
+changed.
+
+Build
+-----
+Configuration:
+  cmake -S <source> -B <build> \
+    -DGBARECOMP_BUILD_RECOMPILER=OFF \
+    -DBUILD_TESTING=ON \
+    -DCMAKE_BUILD_TYPE=Release
+
+Result:
+  KHRecomp linked successfully on Linux.
+
+Tests
+-----
+  kh_widescreen_policy_tests       PASS
+  kh_widescreen_profile_tests      PASS
+  ppu_smoke_tests                  PASS
+  presentation_layout_tests        PASS
+  a11y_text_reader_tests           PASS
+  a11y_source_reader_tests         PASS
+
+Tool smoke
+----------
+  tools/analyze_widescreen_profile.py parsed a synthetic two-segment capture,
+  reported weighted policy/reason totals and ranked both spans successfully.
+
+Profiler regression coverage
+----------------------------
+- two frames with the same display signature aggregate into one CSV segment;
+- BG0 HOFS range 5..9 and VOFS range 12..15 are preserved;
+- enabling WIN0 changes the signature, closes the first segment and records
+  policy=pillarbox, reason=native-window-mask;
+- the generated CSV contains the documented 39 columns;
+- explicit shutdown flushes and closes the file deterministically.
+
+Runtime integration
+-------------------
+The shared ExtendedViewFrameState now carries:
+- completed frame index;
+- DISPCNT and BGCNT0..3;
+- BG0..3 HOFS/VOFS;
+- WIN0H/WIN1H/WIN0V/WIN1V/WININ/WINOUT;
+- logical width and left/right margins.
+
+The state is constructed only while an expanded view is active and a game-owned
+policy callback exists. Native 240x160 rendering does not consult it.
+
+Gameplay limitation
+-------------------
+The source-only archive intentionally excludes the copyrighted ROM and BIOS.
+No new EU-ROM gameplay campaign was therefore run in this phase. Collect with:
+
+  GBARECOMP_KH_WS_PROFILE=kh_widescreen_profile.csv \
+    KHRecomp --view-width 284 ...
+
+The CSV is evidence for the next KH-owned camera/tile-streaming phase; it is not
+a correctness layer and cannot authorize margins by itself.

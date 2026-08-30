@@ -1,0 +1,2186 @@
+--- a/README.md
++++ b/README.md
+@@ -24,7 +24,7 @@
+ - `docs/BUILDING.md` — how to build on Windows (MSYS2/MinGW-w64, SDL2, optional Prism)
+ - `docs/TESTING.md` — how to run and how to validate (soaks, env vars, STRICT_STATIC)
+ - `docs/KNOWN_ISSUES.md` — known bugs and limitations + honest roadmap
+-- `docs/ACCESSIBILITY.md` — the Prism bridge (Phase 1 shipped, Phase 2 open)
++- `docs/ACCESSIBILITY.md` — Prism plus the partially implemented Phase 2 reader
+ - `docs/NOTICE.md` — **READ BEFORE DISTRIBUTING**: ROM/BIOS, credits, disclaimer
+ 
+ ## Quick status
+@@ -32,7 +32,9 @@
+ - **Execution:** ROM 100% native (AOT); dynamic RAM code self-healed (`failed=0`)
+ - **Platform:** Windows (D3D11, WASAPI); headless for testing
+ - **Audio:** mono 65536 Hz (known limitation, see `KNOWN_ISSUES.md`)
+-- **Accessibility:** Shift+A hotkey speaks via NVDA (Phase 1); text reading open
++- **Accessibility:** Shift+A speaks via NVDA; Phase 2A automatically
++  recovers the verified file-selection prompt from the ROM, with a generic
++  source-string probe and VRAM tile fallback. Full-game coverage remains open
+ - **Repository:** source, `generated/`, save, configs and the `prism.dll`
+   (with automatic copy at build time) are versioned. The **ROM and BIOS stay
+   out** for copyright reasons — you provide your own dumps in the expected
+--- a/docs/ACCESSIBILITY.md
++++ b/docs/ACCESSIBILITY.md
+@@ -1,66 +1,121 @@
+-# Accessibility — the Prism bridge (honest state)
++# Accessibility — Prism bridge and automatic text reader
+ 
+-This port has a long-term goal that is **not complete**: making the game
+-playable by screen readers (NVDA, etc.) and by blind users, along the lines of
+-the Pokémon Access project. This document describes exactly what exists today,
+-what does not exist, and what we know needs to happen.
++The long-term goal is keyboard-first, screen-reader-friendly play with NVDA or
++another Prism-supported backend. The implementation is now in **Phase 2A**:
++speech activation works, source UI strings can be intercepted, and a generic
++VRAM tile decoder is available as a fallback. Full coverage of every menu,
++dialogue, card name and changing numeric field is still ongoing.
+ 
+-## What the bridge is
++## Phase 1 — speech bridge (complete)
+ 
+-`gbarecomp/src/runtime/a11y_prism.{h,cpp}` wraps the C API of
+-[Prism](https://github.com/ethindp/prism) (MPL-2.0) — a platform-agnostic
+-TTS/braille library. The bridge is **opt-in at build time**: it is only
+-compiled when the prebuilt Prism artifacts are in `<repo>/prism/` (CMake
+-checks for `prism/include/prism.h` and defines `GBARECOMP_HAVE_PRISM=1`).
+-Without it, the game builds and runs normally, just without speech.
++`gbarecomp/src/runtime/a11y_prism.{h,cpp}` wraps Prism. On Windows, Prism is
++enabled only when its headers and library are present at configure time. On
++other platforms the same API compiles as a no-speech stub, keeping headless and
++o-network builds testable.
+ 
+-## What works today (Phase 1 — shipped and validated)
++- **Shift+A** toggles accessibility without requiring mouse focus.
++- Enabling and disabling the mode produces a spoken confirmation.
++- `GBARECOMP_A11Y=1` starts the reader enabled, which is useful for headless
++  validation and accessible launchers.
++- Shutdown is explicit, so repeated `run_game()` calls do not leak the Prism
++  backend or a diagnostic file.
+ 
+-- **Focus-free hotkey activation:** holding **Shift + A** toggles accessibility
+-  mode. The hook uses `GetAsyncKeyState`, so it works even when the game
+-  window is unfocused — designed exactly that way so the user doesn't have to
+-  click the window first.
+-- **Spoken confirmation:** on enable, the game speaks *"Accessibility mode
+-  on"* and on disable *"Accessibility mode off"* (via NVDA on Windows,
+-  validated in test sessions with captured audio).
+-- **Correct Prism integration:** `prism_init(nullptr)` + registry acquisition +
+-  `prism_backend_initialize` — a single initialization (the double-init
+-  pattern returns `PRISM_ERROR_ALREADY_INITIALIZED`, which was diagnosed and
+-  fixed in development).
+-- **Build:** the keyboard hook is `_WIN32`-only; on other platforms the bridge
+-  compiles without the system hotkey.
++## Phase 2A — automatic source-text reader (implemented)
+ 
+-## What does NOT work (Phase 2 — the main goal, open)
++`a11y_source_reader.{h,cpp}` chains the recompiler function-entry hook and
++examines the original R0–R3 arguments before a translated guest function runs.
++When a game passes a ROM/RAM string pointer—or a pointer-table entry—to a text
++routine, the reader:
+ 
+-The part that actually matters — **reading the game's text** (dialogs, menus,
+-card names) — **has not been implemented yet**. The model we plan follows
+-Pokémon Access:
++1. safely resolves the pointer only inside ROM, EWRAM or IWRAM;
++2. converts ASCII/Latin-1 text to UTF-8;
++3. filters binary/code false positives;
++4. suppresses repeats for a configurable number of frames; and
++5. sends newly observed text to Prism at the end of the guest frame.
+ 
+-1. Decode the **VRAM text tilemap** (the background layer where KH draws the
+-   characters) via `bus.vram_ptr()` + the KH CoM tile→character conversion
+-   table.
+-2. **Detect text changes between frames** (comparing tilemap content) to
+-   trigger speech of dialogs/menus.
+-3. Send the extracted string to Prism.
++The pinned European KH CoM runner supplies the verified function PC
++`0x0805E924`. The deterministic campaign test reaches the file-selection
++screen and produces:
+ 
+-**Status: not started.** There is no text extraction, no tilemap-change
+-trigger, no dialog speech at this time. The discovery tool exists
+-(`a11y_dump.h` / `GBARECOMP_A11Y_DUMP`), but it does not yet produce a
+-consistent tilemap dump — that's where the investigation stopped.
++```text
++accessibility_text frame=896 source=source text="Select a file to use."
++```
+ 
+-## Why it is like this
++This is real text recovered from the ROM's localized string table, not a fixed
++host-side phrase.
+ 
+-Phase 1 (Prism proof of concept + hotkey) was shipped and validated as the
+-first safe step. Phase 2 is a real research project: it requires mapping the
+-KH CoM tile table, understanding the text rendering (which uses its own
+-tilemap, not the simple standard of other GBAs), and getting the trigger right
+-without reading the same line repeatedly. Doing that **honestly** — not as a
+-demo that reads a fixed string — is the remaining work.
++### Source-reader settings
+ 
+-## How to contribute / test
++| Variable | Meaning |
++|---|---|
++| `GBARECOMP_A11Y=1` | start accessibility enabled |
++| `GBARECOMP_A11Y_SOURCE_PCS=0x...,0x...` | override the game's conservative function-PC list |
++| `GBARECOMP_A11Y_SOURCE_TRACE=<path>` | log discovered PC/register/pointer/text candidates |
++| `GBARECOMP_A11Y_SOURCE_AUTO=1` | scan all translated function entries for discovery; noisy, not recommended for play |
++| `GBARECOMP_A11Y_SOURCE_INDIRECT=0/1` | disable/enable one pointer-table dereference |
++| `GBARECOMP_A11Y_SOURCE_MIN_SCORE=<n>` | candidate acceptance threshold; default 90 |
++| `GBARECOMP_A11Y_SOURCE_REPEAT_FRAMES=<n>` | repeat-suppression window; default 180 |
+ 
+-- Build with Prism: just have `prism/include/prism.h` + `prism/lib` +
+-  `prism/bin/prism.dll` in `<repo>/prism/` before running CMake (see
+-  `docs/BUILDING.md`).
+-- Test Phase 1: run the game with NVDA active and press **Shift + A**.
+-- Future work is tracked in `docs/KNOWN_ISSUES.md` (see roadmap).+## Phase 2B — deterministic tile fallback (implemented infrastructure)
++
++`a11y_text_reader.{h,cpp}` observes completed frames and decodes visible
++text-mode backgrounds using hashes of the rendered 8×8 glyph shapes. It
++supports:
++
++- GBA text backgrounds in display modes 0 and 1;
++- 32×32, 64×32, 32×64 and 64×64 screen maps;
++- horizontal/vertical scrolling and tile flips;
++- 4-bpp and 8-bpp tiles;
++- stable-frame debounce and repeated-text suppression; and
++- diagnostic traces containing tile indices and display-oriented hashes.
++
++It requires a game/font glyph map. Source interception is preferred because it
++preserves the selected language and avoids font-specific mapping; tile decoding
++remains necessary for generated numbers, names assembled at runtime, and text
++paths that do not receive a conventional source pointer.
++
++### Tile-reader settings
++
++| Variable | Meaning |
++|---|---|
++| `GBARECOMP_A11Y_GLYPHS=<path>` | hash-to-UTF-8 glyph map |
++| `GBARECOMP_A11Y_TRACE=<path>` | periodic visible tile/hash trace |
++| `GBARECOMP_A11Y_DUMP=<path>` | detailed video-register and visible tilemap dump |
++| `GBARECOMP_A11Y_STABLE_FRAMES=<n>` | frames required before announcement; default 3 |
++| `GBARECOMP_A11Y_MIN_KNOWN=<n>` | minimum decoded glyph count; default 2 |
++| `GBARECOMP_A11Y_BG=-1..3` | automatic background choice or a forced BG |
++
++Glyph-map lines use a 64-bit hexadecimal tile hash, a tab, then the decoded
++value:
++
++```text
++0123456789ABCDEF	A
++FEDCBA9876543210	<space>
++```
++
++## What remains
++
++Automatic text reading is **not complete across the entire game**. Current
++verified coverage includes the file-selection help prompt. Remaining work is
++to identify additional safe source-text call sites, construct the KH font map,
++combine generated numeric fields with labels, and add focus/cursor semantics so
++menus announce the selected item rather than every visible label.
++
++## Reproducible checks
++
++```bash
++cmake -S . -B build-linux -G Ninja \
++  -DCMAKE_BUILD_TYPE=Debug \
++  -DGBARECOMP_COMPILER_CACHE=OFF \
++  -DGBARECOMP_BUILD_RECOMPILER=OFF
++cmake --build build-linux --target KHRecomp \
++  a11y_text_reader_tests a11y_source_reader_tests
++ctest --test-dir build-linux -R 'a11y_(text|source)_reader_tests' \
++  --output-on-failure
++
++GBARECOMP_DEMO_INPUT=campaign GBARECOMP_A11Y=1 \
++  ./build-linux/KHRecomp \
++  --bios gbarecomp/gba_bios.bin \
++  --rom roms/khcom_eur.gba \
++  --frames 1000 --no-window game.toml
++```
+--- a/docs/IMPLEMENTATION_PROGRESS.md
++++ b/docs/IMPLEMENTATION_PROGRESS.md
+@@ -0,0 +1,42 @@
++# Implementation progress — 2026-08-05
++
++## Completed in this continuation
++
++- Extracted and audited the supplied project archive.
++- Corrected the accessibility dump's background-enable test: BG visibility is
++  read from `DISPCNT` bits 8–11, not `BGCNT` bit 7.
++- Added accurate frame numbers, visible grids and tile-shape hashes to the dump.
++- Implemented `A11yTextReader` with map-size, scroll, flip and 4/8-bpp support,
++  stable-frame detection, repeat suppression and reloadable glyph maps.
++- Integrated accessibility servicing into windowed, present-in-place and
++  headless frame paths.
++- Made Prism Windows-only at build time and supplied a non-Prism stub for
++  offline/Linux builds.
++- Added `GBARECOMP_BUILD_RECOMPILER=OFF` for offline runtime-only configuration.
++- Implemented `A11ySourceTextReader`, including safe ROM/EWRAM/IWRAM pointer
++  resolution, one-level string-table dereference, UTF-8 conversion, filtering,
++  repeat suppression, tracing and hook chaining.
++- Added a conservative KH CoM EU call-site rule at `0x0805E924`.
++- Added source-reader and tile-reader unit tests.
++
++## Validation performed
++
++- Full Linux `KHRecomp` target builds successfully.
++- `a11y_text_reader_tests`: pass.
++- `a11y_source_reader_tests`: pass, including hook chaining and pointer-table
++  resolution.
++- 1,000-frame deterministic campaign run exits with status 0 and emits exactly:
++
++```text
++accessibility_text frame=896 source=source text="Select a file to use."
++```
++
++## Next implementation targets
++
++1. Trace and validate additional renderer call sites for dialogue, pause menus,
++   deck/card screens and confirmation prompts.
++2. Build the KH glyph hash map for generated numbers and strings assembled in
++   RAM.
++3. Detect menu cursor/focus changes and announce only the selected item plus its
++   value/help text.
++4. Add Windows/NVDA end-to-end acceptance tests using the Prism build.
+--- a/docs/INDEX.md
++++ b/docs/INDEX.md
+@@ -23,8 +23,8 @@
+   used in the test matrix.
+ 
+ ## Accessibility (Prism)
+-- **`docs/ACCESSIBILITY.md`** — the state of the accessibility bridge: what
+-  speaks today, what we plan and what is intentionally *not* done.
++- **`docs/ACCESSIBILITY.md`** — Prism, the Phase 2 source/tile readers, verified coverage and the
++  remaining full-game work.
+ 
+ ## Development (core)
+ The recompilation core lives in **`gbarecomp/`** and has its own
+--- a/docs/KNOWN_ISSUES.md
++++ b/docs/KNOWN_ISSUES.md
+@@ -95,20 +95,22 @@
+   bridge (NVDA → OneCore → SAPI). Validated with NVDA on the Windows host.
+ - **Status:** completed.
+ 
+-### A11-002 — Automatic text reader (Phase 2) — NOT IMPLEMENTED
+-- **Description:** accessibility does not automatically read the game's
+-  menu/dialog text. The goal (inspired by Pokémon Access) is: read the **VRAM
+-  text tilemap** every frame, decode the glyphs with the KH CoM conversion
+-  table, and announce the text by voice when it changes.
+-- **Existing tools:** `GBARECOMP_A11Y_DUMP=<path>` writes, at each dump-frame,
+-  the video registers + text tilemaps + a round-trip, to discover which
+-  background carries the glyphs and in what encoding.
+-- **Linux backup status:** the backup in `D:\backup_kh\kh-recomp-linux`
+-  **does not contain** any tile analysis (zero font/VRAM/charset files) — only
+-  the recompiled corpus (982 functions). The tile question remains open and is
+-  the main cell of Phase 2.
+-- **How to contribute:** run with `GBARECOMP_A11Y_DUMP=dump.txt`, play until a
+-  menu with text, and share the dump to map the encoding.
++### A11-002 — Automatic text reader (Phase 2) — PARTIAL
++- **Implemented:** a source-string observer chains the translated
++  function-entry hook, resolves ROM/RAM pointers safely, decodes Latin-1 to
++  UTF-8 and suppresses repeated announcements. The pinned EU runner contains a
++  verified call-site default and announces `Select a file to use.` on the file
++  screen.
++- **Fallback implemented:** the visible text-background decoder supports
++  modes 0/1, all regular map sizes, scrolling, flips, 4/8-bpp glyph hashes,
++  stable-frame debounce and diagnostic traces.
++- **Still open:** additional dialogue/menu call sites, the complete KH glyph
++  map, generated numeric fields, selected-item/focus semantics and broad
++  in-game validation.
++- **Discovery tools:** use `GBARECOMP_A11Y_SOURCE_TRACE=<path>` with
++  `GBARECOMP_A11Y_SOURCE_AUTO=1` for source candidates, or
++  `GBARECOMP_A11Y_DUMP` / `GBARECOMP_A11Y_TRACE` for tile mapping. Auto source
++  scanning is intentionally noisy and is not the play-mode default.
+ 
+ ---
+ 
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -128,12 +128,11 @@
+   bug — it is not stereo.
+ - **BIOS chime timing** slightly faster than hardware (imperceptible;
+   documented in KNOWN_ISSUES as LP-001/LP-002).
+-- **Accessible text reader (Phase 2) not yet implemented.** Voice
+-  accessibility turns on (Shift+A speaks), but it does **not automatically
+-  read menu/dialogue text** from the game. We are mapping the text background
+-  tiles via VRAM dumps (`a11y_dump.h` + env var `GBARECOMP_A11Y_DUMP`). The
+-  old Linux backup **contains no** tile analysis (zero font/VRAM/charset
+-  files) — it is work to be done.
++- **Accessible text reader (Phase 2) is partial.** Shift+A speaks, a
++  source-string observer now recovers the localized file-selection prompt, and
++  a deterministic VRAM tile decoder handles mapped glyphs. Full menu/dialogue,
++  generated-number and cursor-focus coverage is still being implemented; see
++  `docs/ACCESSIBILITY.md`.
+ - **Closing the window can produce "terminate called without an active
+   exception"** in some scenarios (usually benign, observed in the logs).
+ - In **partial-cache** regions there may be heal failures (`failed=3–8`) in
+--- a/docs/TESTING.md
++++ b/docs/TESTING.md
+@@ -57,7 +57,11 @@
+ | `GBARECOMP_NO_LAUNCHER` | skips the launcher |
+ | `GBARECOMP_DEFAULT_GAME_CONFIG` | points to a specific `game.toml` |
+ | `GBARECOMP_SCREEN` / `GBARECOMP_SOLAR` | screen profile (raw/unlit/frontlit/backlit/classic) / solar filters |
+-| `GBARECOMP_A11Y_DUMP=<path>` | VRAM snapshots → discover text tiles (Phase 2 a11y) |
++| `GBARECOMP_A11Y=1` | starts the automatic reader enabled |
++| `GBARECOMP_A11Y_SOURCE_TRACE=<path>` | source-string candidate trace with function PC/register |
++| `GBARECOMP_A11Y_SOURCE_PCS=<list>` | overrides the game-specific text call-site list |
++| `GBARECOMP_A11Y_DUMP=<path>` | detailed visible VRAM text-background dump |
++| `GBARECOMP_A11Y_TRACE=<path>` | compact tile-index/hash trace for glyph-map work |
+ | `GBARECOMP_SAVE_TYPE` | save chip type override (e.g. `flash1m`) |
+ | `GBARECOMP_FP_SAVE` | fingerprint-ring save dump to a file |
+ 
+@@ -113,9 +117,9 @@
+ 
+ - **Audio** is delivered `mono S16` at 65,536 Hz (path limitation, not a bug) —
+   there is no stereo/frequency test because the path is mono.
+-- **Accessibility Phase 2** (reading menu/dialog text) is not implemented;
+-  `GBARECOMP_A11Y_DUMP` is the tool to map the text-background tiles, future
+-  work.
++- **Accessibility Phase 2 is partial:** source interception is validated on
++  the file-selection prompt and both reader unit tests pass. Full dialogue,
++  card/menu and cursor-focus coverage remains open.
+ - **Window closing** may emit `terminate called without an active exception`
+   (benign, recurring in the logs).
+ - **Stack overflow crashes** were observed in early cold soaks (rare,
+--- a/gbarecomp/CMakeLists.txt
++++ b/gbarecomp/CMakeLists.txt
+@@ -281,8 +281,10 @@
+     # gbarecomp_armv4t (not gbarecomp_runtime) supply their own.
+     src/runtime/runtime_arm_default_aborts.cpp
+     src/runtime/self_heal_cluster.cpp
+-    # Screen-reader bridge (Prism prebuilt DLL; see prism/ at repo root).
++    # Screen-reader bridge + deterministic text-tile decoder.
+     src/runtime/a11y_prism.cpp
++    src/runtime/a11y_source_reader.cpp
++    src/runtime/a11y_text_reader.cpp
+     # BIOS dispatch/body selection is handled below. Clean checkouts use a
+     # tracked empty stub; locally generated BIOS output is selected as a unit.
+ )
+@@ -317,7 +319,7 @@
+ target_include_directories(gbarecomp_runtime PUBLIC src/runtime)
+ # Optional screen-reader bridge (Prism). Present only when the prebuilt
+ # release artifacts have been dropped into <repo>/prism/.
+-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../prism/include/prism.h")
++if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../prism/include/prism.h")
+     target_include_directories(gbarecomp_runtime PRIVATE
+         "${CMAKE_CURRENT_SOURCE_DIR}/../prism/include"
+         "${CMAKE_CURRENT_SOURCE_DIR}/../prism/lib")
+@@ -435,39 +437,47 @@
+ add_executable(gba_scan tools/gba_scan/main.cpp)
+ target_link_libraries(gba_scan PRIVATE gbarecomp_armv4t gbarecomp_gba)
+ 
+-# A local toml++ checkout remains useful for offline development, but it is
+-# intentionally ignored.  Fresh clones/worktrees must still be able to build
+-# gba_recompile, so resolve the pinned upstream dependency into the build tree
+-# when the local single-header checkout is absent.
+-find_path(GBARECOMP_TOMLPP_INCLUDE_DIR
+-    NAMES toml.hpp
+-    HINTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/tomlpp"
+-    NO_DEFAULT_PATH)
+-if(NOT GBARECOMP_TOMLPP_INCLUDE_DIR)
+-    include(FetchContent)
+-    set(TOMLPLUSPLUS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+-    set(TOMLPLUSPLUS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+-    FetchContent_Declare(tomlplusplus
+-        GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git
+-        GIT_TAG 30172438cee64926dc41fdd9c11fb3ba5b2ba9de)
+-    FetchContent_MakeAvailable(tomlplusplus)
+-    set(GBARECOMP_TOMLPP_INCLUDE_DIR "${tomlplusplus_SOURCE_DIR}")
+-    message(STATUS
+-        "gbarecomp: fetched pinned toml++ v3.4.0 for gba_recompile")
++option(GBARECOMP_BUILD_RECOMPILER
++    "Build gba_recompile (requires toml++; disable for offline runtime-only builds)"
++    ON)
++if(GBARECOMP_BUILD_RECOMPILER)
++    # A local toml++ checkout remains useful for offline development, but it is
++    # intentionally ignored.  Fresh clones/worktrees must still be able to build
++    # gba_recompile, so resolve the pinned upstream dependency into the build tree
++    # when the local single-header checkout is absent.
++    find_path(GBARECOMP_TOMLPP_INCLUDE_DIR
++        NAMES toml.hpp
++        HINTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/tomlpp"
++        NO_DEFAULT_PATH)
++    if(NOT GBARECOMP_TOMLPP_INCLUDE_DIR)
++        include(FetchContent)
++        set(TOMLPLUSPLUS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
++        set(TOMLPLUSPLUS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
++        FetchContent_Declare(tomlplusplus
++            GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git
++            GIT_TAG 30172438cee64926dc41fdd9c11fb3ba5b2ba9de)
++        FetchContent_MakeAvailable(tomlplusplus)
++        set(GBARECOMP_TOMLPP_INCLUDE_DIR "${tomlplusplus_SOURCE_DIR}")
++        message(STATUS
++            "gbarecomp: fetched pinned toml++ v3.4.0 for gba_recompile")
++    else()
++        message(STATUS
++            "gbarecomp: using local toml++ at ${GBARECOMP_TOMLPP_INCLUDE_DIR}")
++    endif()
++
++    add_executable(gba_recompile
++        tools/gba_recompile/main.cpp
++        tools/gba_recompile/config.cpp)
++    target_include_directories(gba_recompile PRIVATE
++        tools/gba_recompile
++        src/armv4t
++        "${GBARECOMP_TOMLPP_INCLUDE_DIR}")
++    target_link_libraries(gba_recompile PRIVATE
++        gbarecomp_recompile_core gbarecomp_armv4t gbarecomp_gba)
+ else()
+     message(STATUS
+-        "gbarecomp: using local toml++ at ${GBARECOMP_TOMLPP_INCLUDE_DIR}")
+-endif()
+-
+-add_executable(gba_recompile
+-    tools/gba_recompile/main.cpp
+-    tools/gba_recompile/config.cpp)
+-target_include_directories(gba_recompile PRIVATE
+-    tools/gba_recompile
+-    src/armv4t
+-    "${GBARECOMP_TOMLPP_INCLUDE_DIR}")
+-target_link_libraries(gba_recompile PRIVATE
+-    gbarecomp_recompile_core gbarecomp_armv4t gbarecomp_gba)
++        "gbarecomp: GBARECOMP_BUILD_RECOMPILER=OFF — skipping toml++ and gba_recompile")
++endif()
+ 
+ add_executable(symbol_import tools/symbol_import/main.cpp)
+ target_link_libraries(symbol_import PRIVATE gbarecomp_armv4t)
+@@ -489,7 +499,7 @@
+ set(TEST_ROM_ARM_HEADER   ${TEST_ROM_ARM_OUTDIR}/recompiled.h)
+ file(MAKE_DIRECTORY ${TEST_ROM_ARM_OUTDIR})
+ 
+-if(EXISTS ${GBA_SUITE_ROOT}/arm/arm.gba)
++if(GBARECOMP_BUILD_RECOMPILER AND EXISTS ${GBA_SUITE_ROOT}/arm/arm.gba)
+     add_custom_command(
+         OUTPUT  ${TEST_ROM_ARM_DISPATCH} ${TEST_ROM_ARM_BODIES}
+                 ${TEST_ROM_ARM_HEADER}
+@@ -529,7 +539,7 @@
+ set(TEST_ROM_THUMB_HEADER   ${TEST_ROM_THUMB_OUTDIR}/recompiled.h)
+ file(MAKE_DIRECTORY ${TEST_ROM_THUMB_OUTDIR})
+ 
+-if(EXISTS ${GBA_SUITE_ROOT}/thumb/thumb.gba)
++if(GBARECOMP_BUILD_RECOMPILER AND EXISTS ${GBA_SUITE_ROOT}/thumb/thumb.gba)
+     add_custom_command(
+         OUTPUT  ${TEST_ROM_THUMB_DISPATCH} ${TEST_ROM_THUMB_BODIES}
+                 ${TEST_ROM_THUMB_HEADER}
+@@ -608,6 +618,17 @@
+ add_executable(audio_drc_tests tests/runtime/audio_drc_test.cpp)
+ target_include_directories(audio_drc_tests PRIVATE src/runtime)
+ add_test(NAME audio_drc_tests COMMAND audio_drc_tests)
++
++add_executable(a11y_text_reader_tests
++    tests/a11y/text_reader_test.cpp
++    src/runtime/a11y_text_reader.cpp)
++target_include_directories(a11y_text_reader_tests PRIVATE src/runtime)
++add_test(NAME a11y_text_reader_tests COMMAND a11y_text_reader_tests)
++
++add_gbarecomp_runtime_stack_test(a11y_source_reader_tests
++    tests/a11y/source_reader_test.cpp)
++target_include_directories(a11y_source_reader_tests PRIVATE
++    src/runtime src/gba src/armv4t)
+ 
+ # Self-heal proposal clustering — pure logic, links only the standalone
+ # clustering TU (no runtime/bus/overlay dependencies).
+--- a/gbarecomp/src/runtime/a11y_dump.h
++++ b/gbarecomp/src/runtime/a11y_dump.h
+@@ -1,21 +1,23 @@
+-// a11y_dump.h - diagnostics for the Fase-2 text reader. When
+-// GBARECOMP_A11Y_DUMP is set to a path, each presented frame that also
+-// crosses a dump-frame threshold journals the GBA video registers, every
+-// text-mode background tilemap, and a small round-trip so we can learn which
+-// background carries KH CoM's dialog/menu glyphs and what encoding it uses.
++// a11y_dump.h — low-overhead diagnostics for the Phase-2 text reader.
++//
++// GBARECOMP_A11Y_DUMP=<path> records the *visible* text-background tile grids
++// every ~30 guest frames. Each cell contains tile-index/pixel-signature, which
++// is enough to build GBARECOMP_A11Y_GLYPHS maps without relying on unstable tile
++// indices. This helper intentionally remains header-only and opt-in.
+ #pragma once
+ 
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+-#include <cstring>
++
++#include "a11y_text_reader.h"
+ 
+ namespace gbarecomp {
+ 
+ struct A11yDumpState {
+     FILE* out = nullptr;
+     bool on = false;
+-    int countdown = 0;
++    uint64_t last_frame = 0;
+ };
+ 
+ inline A11yDumpState& a11y_dump_state() {
+@@ -23,65 +25,131 @@
+     return s;
+ }
+ 
+-// Open the dump log once. Called by the runtime. Frame numbers we snapshot
+-// (relative to a11y enabling) can be widened after inspecting the first one.
++inline void a11y_dump_stop() {
++    A11yDumpState& s = a11y_dump_state();
++    if (s.out) {
++        std::fprintf(s.out, "a11y_dump end\n");
++        std::fclose(s.out);
++    }
++    s = {};
++}
++
+ inline void a11y_dump_start() {
++    a11y_dump_stop();
+     A11yDumpState& s = a11y_dump_state();
+     const char* path = std::getenv("GBARECOMP_A11Y_DUMP");
+     if (!path || !*path) return;
+     s.out = std::fopen(path, "wb");
+     s.on = s.out != nullptr;
+-    if (s.on) std::fprintf(s.out, "a11y_dump begin\n");
++    if (s.on) {
++        std::fprintf(s.out,
++            "a11y_dump begin\n"
++            "# cell format: tile_index/pixel_hash_low32; dots are blank tiles\n");
++    }
+ }
+ 
+-// Called every presented frame. `io` = 0x04000000 page, `vram` = 96KB.
+-inline void a11y_dump_frame(const uint8_t* io, const uint8_t* vram) {
++inline uint16_t a11y_dump_rd16(const uint8_t* p, uint32_t off) {
++    return static_cast<uint16_t>(p[off]) |
++           (static_cast<uint16_t>(p[off + 1]) << 8);
++}
++
++inline bool a11y_dump_text_bg(int mode, int bg) {
++    return mode == 0 || (mode == 1 && (bg == 0 || bg == 1));
++}
++
++inline void a11y_dump_map_dims(int size, int* width, int* height) {
++    *width = (size == 1 || size == 3) ? 64 : 32;
++    *height = (size == 2 || size == 3) ? 64 : 32;
++}
++
++inline uint32_t a11y_dump_entry_off(uint32_t map_base, int map_width,
++                                     int tx, int ty) {
++    const int block_x = tx / 32;
++    const int block_y = ty / 32;
++    const int blocks_per_row = map_width / 32;
++    const int block = block_y * blocks_per_row + block_x;
++    return map_base + static_cast<uint32_t>(block * 0x800 +
++        ((ty & 31) * 32 + (tx & 31)) * 2);
++}
++
++inline bool a11y_dump_blank_tile(const uint8_t* vram, uint32_t char_base,
++                                  uint16_t entry, bool eight_bpp) {
++    constexpr uint32_t kVramSize = 96u * 1024u;
++    const uint32_t bytes = eight_bpp ? 64u : 32u;
++    const uint32_t off = char_base + (entry & 0x03FFu) * bytes;
++    if (off + bytes > kVramSize) return true;
++    for (uint32_t i = 0; i < bytes; ++i) {
++        if (vram[off + i] != 0) return false;
++    }
++    return true;
++}
++
++// Called once per completed guest frame. `io` is the 0x04000000 page and
++// `vram` is the 96 KiB GBA VRAM region.
++inline void a11y_dump_frame(const uint8_t* io, const uint8_t* vram,
++                            uint64_t frame_number) {
+     A11yDumpState& s = a11y_dump_state();
+-    if (!s.on) return;
++    if (!s.on || !io || !vram) return;
++    if (s.last_frame != 0 && frame_number < s.last_frame + 30) return;
++    s.last_frame = frame_number;
+ 
+-    // Snapshot every ~30 frames (1/sec) so menu transitions are observable.
+-    if (++s.countdown < 30) return;
+-    s.countdown = 0;
++    const uint16_t disp = a11y_dump_rd16(io, 0x000);
++    const int mode = disp & 0x07;
++    std::fprintf(s.out, "\n--- frame=%llu DISPCNT=0x%04X mode=%d\n",
++                 static_cast<unsigned long long>(frame_number), disp, mode);
+ 
+-    auto rd16 = [&](uint32_t off) -> uint16_t {
+-        return static_cast<uint16_t>(io[off]) |
+-               (static_cast<uint16_t>(io[off + 1]) << 8);
+-    };
+-    const uint16_t disp = rd16(0x000);
+-    const uint16_t bg0 = rd16(0x008);
+-    const uint16_t bg1 = rd16(0x00A);
+-    const uint16_t bg2 = rd16(0x00C);
+-    const uint16_t bg3 = rd16(0x00E);
+-    std::fprintf(s.out,
+-                 "\n--- frame#64 DISPCNT=0x%04X bg0=0x%04X bg1=0x%04X "
+-                 "bg2=0x%04X bg3=0x%04X\n",
+-                 disp, bg0, bg1, bg2, bg3);
++    for (int bg = 0; bg < 4; ++bg) {
++        // BG enable lives in DISPCNT bits 8..11. The previous diagnostic
++        // mistakenly tested BGCNT bit 7 (8-bpp palette mode), silently omitting
++        // all 4-bpp text layers.
++        if (!a11y_dump_text_bg(mode, bg) ||
++            (disp & (1u << (8 + bg))) == 0)
++            continue;
+ 
+-    // For each enabled text-mode BG (mode 0/1/2), print its first screenblock
+-    // as a raw hex map so we can spot glyph regions for the dialog box.
+-    for (int bg = 0; bg < 4; bg++) {
+-        const uint16_t cnt = (bg == 0) ? bg0 : (bg == 1) ? bg1 : (bg == 2) ? bg2 : bg3;
+-        if ((cnt & 0x0080u) == 0) continue;  // BG enable bit
+-        const int mode = disp & 0x07;
+-        if (mode >= 3) break;  // bitmap modes
+-        const int char_base = (cnt >> 2) & 0x03;      // tileset block
+-        const int map_base  = ((cnt >> 8) & 0x1F) * 0x800;  // tilemap block
+-        const int size      = (cnt >> 14) & 0x03;     // 0=256x256 ...
+-        std::fprintf(s.out, "BG%d map_base=0x%04X char=0x%04X size=%d\n",
+-                     bg, map_base, char_base * 0x4000, size);
+-        // Screen 0 (top-left 256x256): 32x32 entries.
+-        for (int ty = 0; ty < 32; ty++) {
+-            for (int tx = 0; tx < 32; tx++) {
+-                int idx = ty * 32 + tx;
+-                uint16_t e = static_cast<uint16_t>(vram[map_base + idx * 2]) |
+-                             (static_cast<uint16_t>(vram[map_base + idx * 2 + 1])
+-                              << 8);
+-                std::fprintf(s.out, "%04X ", e & 0x3FF);
++        const uint16_t cnt =
++            a11y_dump_rd16(io, 0x008u + static_cast<uint32_t>(bg * 2));
++        const bool eight_bpp = (cnt & 0x0080u) != 0;
++        const uint32_t char_base =
++            static_cast<uint32_t>((cnt >> 2) & 0x03) * 0x4000u;
++        const uint32_t map_base =
++            static_cast<uint32_t>((cnt >> 8) & 0x1F) * 0x800u;
++        int map_width = 32;
++        int map_height = 32;
++        a11y_dump_map_dims((cnt >> 14) & 0x03, &map_width, &map_height);
++        const int first_x =
++            (a11y_dump_rd16(io, 0x010u + static_cast<uint32_t>(bg * 4)) &
++             0x01FFu) / 8;
++        const int first_y =
++            (a11y_dump_rd16(io, 0x012u + static_cast<uint32_t>(bg * 4)) &
++             0x01FFu) / 8;
++
++        std::fprintf(s.out,
++                     "BG%d BGCNT=0x%04X bpp=%d char=0x%04X map=0x%04X "
++                     "size=%dx%d scroll_tile=%d,%d\n",
++                     bg, cnt, eight_bpp ? 8 : 4, char_base, map_base,
++                     map_width, map_height, first_x, first_y);
++
++        for (int sy = 0; sy < 21; ++sy) {
++            for (int sx = 0; sx < 31; ++sx) {
++                const int tx = (first_x + sx) % map_width;
++                const int ty = (first_y + sy) % map_height;
++                const uint32_t off =
++                    a11y_dump_entry_off(map_base, map_width, tx, ty);
++                const uint16_t entry = a11y_dump_rd16(vram, off);
++                if (a11y_dump_blank_tile(vram, char_base, entry, eight_bpp)) {
++                    std::fprintf(s.out, " .... /........");
++                } else {
++                    const uint64_t hash = a11y_tile_signature(
++                        vram, char_base, entry, eight_bpp);
++                    std::fprintf(s.out, " %04X/%08llX", entry & 0x03FFu,
++                                 static_cast<unsigned long long>(
++                                     hash & 0xFFFFFFFFu));
++                }
+             }
+-            std::fprintf(s.out, "\n");
++            std::fputc('\n', s.out);
+         }
+     }
+     std::fflush(s.out);
+ }
+ 
+-}  // namespace gbare+}  // namespace gbarecomp
+--- a/gbarecomp/src/runtime/a11y_prism.cpp
++++ b/gbarecomp/src/runtime/a11y_prism.cpp
+@@ -1,21 +1,15 @@
+ // a11y_prism.cpp — Screen-reader bridge implementation (Prism C API).
+-//
+-// Links the prebuilt Prism release DLL (see prism/ in the repo root).
+-// Important: prism_registry_acquire() returns an *uninitialized* backend that
+-// must go through prism_backend_initialize() before use. (Using
+-// prism_registry_acquire_best() returns an already-initialized backend, so
+-// calling initialize again fails with PRISM_ERROR_ALREADY_INITIALIZED / 15.)
+-// We follow Prism's own nvda_backend_demo: prism_init(nullptr) then explicit
+-// acquire + initialize, falling back NVDA -> OneCore -> SAPI, then speaker.
+ #include "a11y_prism.h"
+ 
+ #include <cstdio>
+-#include <cstring>
+ 
++#if defined(GBARECOMP_HAVE_PRISM)
+ #include "prism.h"
++#endif
+ 
+ namespace gbarecomp {
+ 
++#if defined(GBARECOMP_HAVE_PRISM)
+ namespace {
+ 
+ struct PrismHandles {
+@@ -26,8 +20,6 @@
+ 
+ PrismHandles g_;
+ 
+-// Backend ids in the order we prefer them. NVDA is first because the user runs
+-// NVDA; the later entries are sane fallbacks for a machine without it.
+ constexpr PrismBackendId kPreferredBackends[] = {
+     PRISM_BACKEND_NVDA,
+     PRISM_BACKEND_ONE_CORE,
+@@ -44,7 +36,7 @@
+     PrismError er = prism_backend_initialize(be);
+     if (er != PRISM_OK) {
+         std::fprintf(stderr, "[a11y] backend %s init error %d (%s)\n",
+-                     prism_registry_name(ctx, id), (int)er,
++                     prism_registry_name(ctx, id), static_cast<int>(er),
+                      prism_error_string(er));
+         prism_backend_free(be);
+         return false;
+@@ -73,17 +65,17 @@
+             return true;
+         }
+     }
+-    // Last resort: any available backend designed for this platform.
+-    std::fprintf(stderr, "[a11y] no preferred backend init'd; last resort\n");
++
++    std::fprintf(stderr, "[a11y] no preferred backend initialized; trying best\n");
+     PrismBackend* be = prism_registry_acquire_best(ctx);
+     if (be) {
+-        g_.backend = be;  // acquire_best returns already-initialized backend
++        g_.backend = be;  // acquire_best returns an initialized backend.
+         g_.ok = true;
+         std::fprintf(stderr, "[a11y] active backend (best): %s\n",
+                      prism_backend_name(be));
+         return true;
+     }
+-    std::fprintf(stderr, "[a11y] no prism backend available\n");
++    std::fprintf(stderr, "[a11y] no Prism backend available\n");
+     return false;
+ }
+ 
+@@ -99,13 +91,28 @@
+ void a11y_speak(const char* text, bool interrupt) {
+     if (!g_.ok || !text || !*text) return;
+     PrismError er = prism_backend_speak(g_.backend, text, interrupt);
+-    if (er != PRISM_OK)
+-        std::fprintf(stderr, "[a11y] speak error %d (%s)\n", (int)er,
+-                     prism_error_string(er));
++    if (er != PRISM_OK) {
++        std::fprintf(stderr, "[a11y] speak error %d (%s)\n",
++                     static_cast<int>(er), prism_error_string(er));
++    }
+ }
+ 
+ bool a11y_active() {
+     return g_.ok;
+ }
+ 
+-}  // namespace gbarecomp+#else
++
++bool a11y_init() {
++    std::fprintf(stderr,
++        "[a11y] Prism is unavailable in this build; tile tracing remains available\n");
++    return false;
++}
++
++void a11y_shutdown() {}
++void a11y_speak(const char*, bool) {}
++bool a11y_active() { return false; }
++
++#endif
++
++}  // namespace gbarecomp
+--- a/gbarecomp/src/runtime/a11y_source_reader.cpp
++++ b/gbarecomp/src/runtime/a11y_source_reader.cpp
+@@ -0,0 +1,401 @@
++#include "a11y_source_reader.h"
++
++#include "../armv4t/runtime_arm.h"
++#include "../gba/gba_bus.h"
++#include "../gba/gba_ppu.h"
++#include "runtime_bus_bridge.h"
++
++#include <algorithm>
++#include <cctype>
++#include <cerrno>
++#include <cstdlib>
++#include <cstring>
++#include <sstream>
++
++namespace gbarecomp {
++namespace {
++
++A11ySourceTextReader* g_reader = nullptr;
++void (*g_previous_hook)(uint32_t) = nullptr;
++
++bool env_bool(const char* name, bool fallback) {
++    const char* s = std::getenv(name);
++    if (!s || !*s) return fallback;
++    return !(s[0] == '0' && s[1] == '\0');
++}
++
++int env_int(const char* name, int fallback, int lo, int hi) {
++    const char* s = std::getenv(name);
++    if (!s || !*s) return fallback;
++    char* end = nullptr;
++    long value = std::strtol(s, &end, 0);
++    if (!end || *end != '\0') return fallback;
++    return std::clamp(static_cast<int>(value), lo, hi);
++}
++
++void append_utf8_latin1(std::string& out, uint8_t c) {
++    if (c < 0x80) {
++        out.push_back(static_cast<char>(c));
++    } else {
++        out.push_back(static_cast<char>(0xC0u | (c >> 6)));
++        out.push_back(static_cast<char>(0x80u | (c & 0x3Fu)));
++    }
++}
++
++std::string normalize_spaces(std::string s) {
++    std::string out;
++    out.reserve(s.size());
++    bool pending_space = false;
++    for (unsigned char c : s) {
++        if (std::isspace(c)) {
++            pending_space = !out.empty();
++            continue;
++        }
++        if (pending_space) out.push_back(' ');
++        pending_space = false;
++        out.push_back(static_cast<char>(c));
++    }
++    while (!out.empty() && out.back() == ' ') out.pop_back();
++    return out;
++}
++
++bool text_looks_useful(const std::string& text, int alpha, int ascii_alpha,
++                       int ascii_printable, int source_bytes, int digits,
++                       int spaces, int punctuation) {
++    if (text.size() < 3 || text.size() > 180 || alpha < 2 || ascii_alpha < 2)
++        return false;
++    // European UI text may contain accents, but arbitrary ROM/code bytes often
++    // look like long runs of Latin-1 letters. Require a predominantly ASCII
++    // source string; isolated accented characters remain supported.
++    if (source_bytes <= 0 || ascii_printable * 100 < source_bytes * 75)
++        return false;
++    const int useful = alpha + digits + spaces + punctuation;
++    if (useful < 3) return false;
++
++    // Avoid common non-UI identifiers and source/debug artefacts. This is only
++    // a broad safety filter; per-game exact PCs can be supplied via the env var.
++    if (text.find("::") != std::string::npos ||
++        text.find("\\") != std::string::npos ||
++        text.find(".cpp") != std::string::npos ||
++        text.find(".h") != std::string::npos ||
++        text.find("0x") == 0) {
++        return false;
++    }
++    return true;
++}
++
++uint64_t current_frame() {
++    if (gba::GbaPpu* ppu = active_ppu()) return ppu->frame_count();
++    return 0;
++}
++
++}  // namespace
++
++extern "C" void a11y_source_fn_entry_hook(uint32_t pc) {
++    // Preserve the previously installed debug hook. It must run with untouched
++    // guest arguments, before this observer performs host-only memory reads.
++    if (g_previous_hook && g_previous_hook != &a11y_source_fn_entry_hook)
++        g_previous_hook(pc);
++    if (g_reader) g_reader->on_function_entry(pc);
++}
++
++A11ySourceTextReader::A11ySourceTextReader() {
++    reload_from_environment();
++}
++
++A11ySourceTextReader::~A11ySourceTextReader() {
++    uninstall();
++    if (trace_) std::fclose(trace_);
++}
++
++void A11ySourceTextReader::open_trace(const char* path) {
++    if (trace_) {
++        std::fclose(trace_);
++        trace_ = nullptr;
++    }
++    traced_hits_.clear();
++    if (!path || !*path) return;
++    trace_ = std::fopen(path, "wb");
++    if (!trace_) {
++        std::fprintf(stderr, "[a11y-source] cannot open trace %s: %s\n",
++                     path, std::strerror(errno));
++        return;
++    }
++    std::fprintf(trace_,
++        "# KHRecomp accessibility source-text trace\n"
++        "# frame pc register pointer direct/indirect score text\n");
++    std::fflush(trace_);
++}
++
++void A11ySourceTextReader::reload_from_environment() {
++    auto_scan_ = env_bool("GBARECOMP_A11Y_SOURCE_AUTO", true);
++    inspect_indirect_ = env_bool("GBARECOMP_A11Y_SOURCE_INDIRECT", true);
++    min_score_ = env_int("GBARECOMP_A11Y_SOURCE_MIN_SCORE", 90, 0, 1000);
++    max_per_frame_ = env_int("GBARECOMP_A11Y_SOURCE_MAX", 8, 1, 64);
++    repeat_frames_ = env_int("GBARECOMP_A11Y_SOURCE_REPEAT_FRAMES", 180, 0, 36000);
++
++    allowed_pcs_.clear();
++    env_pcs_supplied_ = false;
++    if (const char* pcs = std::getenv("GBARECOMP_A11Y_SOURCE_PCS")) {
++        env_pcs_supplied_ = pcs[0] != '\0';
++        std::stringstream ss(pcs);
++        std::string token;
++        while (std::getline(ss, token, ',')) {
++            char* end = nullptr;
++            const unsigned long value = std::strtoul(token.c_str(), &end, 0);
++            if (end && end != token.c_str())
++                allowed_pcs_.insert(static_cast<uint32_t>(value) & ~1u);
++        }
++    }
++    open_trace(std::getenv("GBARECOMP_A11Y_SOURCE_TRACE"));
++    reset();
++}
++
++
++void A11ySourceTextReader::set_default_pcs(const uint32_t* pcs,
++                                           std::size_t count) {
++    if (env_pcs_supplied_ || !pcs || count == 0) return;
++    allowed_pcs_.clear();
++    for (std::size_t i = 0; i < count; ++i)
++        allowed_pcs_.insert(pcs[i] & ~1u);
++}
++
++void A11ySourceTextReader::reset() {
++    hits_.clear();
++    recently_emitted_.clear();
++}
++
++void A11ySourceTextReader::install() {
++    if (installed_) return;
++    previous_hook_ = g_runtime_fn_entry_hook;
++    g_previous_hook = previous_hook_;
++    g_reader = this;
++    g_runtime_fn_entry_hook = &a11y_source_fn_entry_hook;
++    installed_ = true;
++    if (trace_) {
++        std::fprintf(trace_, "# hook installed previous=%p\n",
++                     reinterpret_cast<void*>(previous_hook_));
++        std::fflush(trace_);
++    }
++}
++
++void A11ySourceTextReader::uninstall() {
++    if (!installed_) return;
++    if (g_runtime_fn_entry_hook == &a11y_source_fn_entry_hook)
++        g_runtime_fn_entry_hook = previous_hook_;
++    if (g_reader == this) g_reader = nullptr;
++    if (g_previous_hook == previous_hook_) g_previous_hook = nullptr;
++    previous_hook_ = nullptr;
++    installed_ = false;
++}
++
++bool A11ySourceTextReader::pc_allowed(uint32_t pc) const {
++    if (!allowed_pcs_.empty()) return allowed_pcs_.count(pc & ~1u) != 0;
++    return auto_scan_;
++}
++
++bool A11ySourceTextReader::decode_pointer(uint32_t address, std::string* out,
++                                          bool* from_rom) const {
++    if (!out || !from_rom) return false;
++    const gba::GbaBus* bus = active_bus();
++    if (!bus) return false;
++
++    const uint8_t* base = nullptr;
++    std::size_t available = 0;
++    *from_rom = false;
++
++    const uint32_t region = address >> 24;
++    if (region >= 0x08u && region <= 0x0Du) {
++        const uint32_t off = (address - 0x08000000u) & 0x01FFFFFFu;
++        if (!bus->rom_ptr() || off >= bus->rom_size()) return false;
++        base = bus->rom_ptr() + off;
++        available = bus->rom_size() - off;
++        *from_rom = true;
++    } else if (address >= 0x02000000u && address < 0x02040000u) {
++        const uint32_t off = address - 0x02000000u;
++        base = bus->ewram_ptr() + off;
++        available = 0x40000u - off;
++    } else if (address >= 0x03000000u && address < 0x03008000u) {
++        const uint32_t off = address - 0x03000000u;
++        base = bus->iwram_ptr() + off;
++        available = 0x8000u - off;
++    } else {
++        return false;
++    }
++
++    const std::size_t limit = std::min<std::size_t>(available, 192u);
++    std::string decoded;
++    decoded.reserve(limit);
++    int alpha = 0, ascii_alpha = 0, ascii_printable = 0;
++    int digits = 0, spaces = 0, punctuation = 0;
++    bool terminated = false;
++    for (std::size_t i = 0; i < limit; ++i) {
++        const uint8_t c = base[i];
++        if (c == 0 || c == 0xFFu) {
++            terminated = true;
++            break;
++        }
++        if (c == '\r' || c == '\n' || c == '\t') {
++            decoded.push_back(' ');
++            ++spaces;
++            continue;
++        }
++        if (c < 0x20u || (c >= 0x7Fu && c < 0xA0u)) return false;
++        append_utf8_latin1(decoded, c);
++        if (c >= 0x20u && c < 0x7Fu) ++ascii_printable;
++        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
++            ++alpha;
++            ++ascii_alpha;
++        } else if (c >= 0xC0u) {
++            ++alpha;
++        }
++        else if (c >= '0' && c <= '9')
++            ++digits;
++        else if (c == ' ')
++            ++spaces;
++        else
++            ++punctuation;
++    }
++    if (!terminated) return false;
++    decoded = normalize_spaces(decoded);
++    if (!text_looks_useful(decoded, alpha, ascii_alpha, ascii_printable,
++                           static_cast<int>(decoded.size()), digits, spaces,
++                           punctuation))
++        return false;
++    *out = std::move(decoded);
++    return true;
++}
++
++bool A11ySourceTextReader::read_u32(uint32_t address, uint32_t* out) const {
++    if (!out) return false;
++    const gba::GbaBus* bus = active_bus();
++    if (!bus || (address & 3u)) return false;
++    const uint8_t* p = nullptr;
++    if (address >= 0x02000000u && address + 3u < 0x02040000u)
++        p = bus->ewram_ptr() + (address - 0x02000000u);
++    else if (address >= 0x03000000u && address + 3u < 0x03008000u)
++        p = bus->iwram_ptr() + (address - 0x03000000u);
++    else if ((address >> 24) >= 0x08u && (address >> 24) <= 0x0Du) {
++        const uint32_t off = (address - 0x08000000u) & 0x01FFFFFFu;
++        if (!bus->rom_ptr() || off + 3u >= bus->rom_size()) return false;
++        p = bus->rom_ptr() + off;
++    }
++    if (!p) return false;
++    *out = static_cast<uint32_t>(p[0]) |
++           (static_cast<uint32_t>(p[1]) << 8) |
++           (static_cast<uint32_t>(p[2]) << 16) |
++           (static_cast<uint32_t>(p[3]) << 24);
++    return true;
++}
++
++void A11ySourceTextReader::consider_pointer(uint32_t pc, int reg,
++                                            uint32_t address,
++                                            bool indirect) {
++    std::string text;
++    bool from_rom = false;
++    if (!decode_pointer(address, &text, &from_rom)) return;
++
++    int score = from_rom ? 100 : 82;
++    if (indirect) score -= 25;
++    if (text.find(' ') != std::string::npos) score += 8;
++    if (text.back() == '.' || text.back() == '!' || text.back() == '?' ||
++        text.back() == ':') score += 6;
++    score += std::min<int>(static_cast<int>(text.size()) / 8, 12);
++
++    Hit hit;
++    hit.frame = current_frame();
++    hit.pc = pc & ~1u;
++    hit.address = address;
++    hit.reg = reg;
++    hit.score = score;
++    hit.indirect = indirect;
++    hit.text = std::move(text);
++
++    // Suppress exact duplicates generated by multiple aliases in one frame.
++    for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
++        if (it->frame != hit.frame) break;
++        if (it->text == hit.text) {
++            if (hit.score > it->score) *it = hit;
++            return;
++        }
++    }
++    hits_.push_back(hit);
++    while (hits_.size() > 512) hits_.pop_front();
++
++    if (trace_) {
++        char key[512];
++        std::snprintf(key, sizeof(key), "%08X:%08X:%d:%s", hit.pc,
++                      hit.address, indirect ? 1 : 0, hit.text.c_str());
++        if (traced_hits_.insert(key).second) {
++            std::fprintf(trace_, "%llu %08X R%d %08X %s score=%d %s\n",
++                         static_cast<unsigned long long>(hit.frame), hit.pc,
++                         hit.reg, hit.address,
++                         indirect ? "indirect" : "direct", hit.score,
++                         hit.text.c_str());
++            std::fflush(trace_);
++        }
++    }
++}
++
++void A11ySourceTextReader::on_function_entry(uint32_t pc) {
++    if ((!enabled_ && !trace_) || !pc_allowed(pc)) return;
++    for (int reg = 0; reg < 4; ++reg) {
++        const uint32_t value = g_cpu.R[reg];
++        consider_pointer(pc, reg, value, false);
++        if (!inspect_indirect_) continue;
++        uint32_t nested = 0;
++        if (read_u32(value, &nested)) consider_pointer(pc, reg, nested, true);
++    }
++}
++
++std::string A11ySourceTextReader::observe(uint64_t frame_number) {
++    if (!enabled_) {
++        // Trace mode may collect while speech is disabled; do not let stale
++        // boot strings burst out when the user later enables accessibility.
++        while (!hits_.empty() && hits_.front().frame + 2 < frame_number)
++            hits_.pop_front();
++        return {};
++    }
++
++    for (auto it = recently_emitted_.begin(); it != recently_emitted_.end();) {
++        if (it->second + static_cast<uint64_t>(repeat_frames_) < frame_number)
++            it = recently_emitted_.erase(it);
++        else
++            ++it;
++    }
++
++    std::vector<Hit> candidates;
++    while (!hits_.empty() && hits_.front().frame <= frame_number) {
++        Hit hit = std::move(hits_.front());
++        hits_.pop_front();
++        if (hit.frame + 2 < frame_number || hit.score < min_score_) continue;
++        auto recent = recently_emitted_.find(hit.text);
++        if (recent != recently_emitted_.end() &&
++            recent->second + static_cast<uint64_t>(repeat_frames_) >= frame_number)
++            continue;
++        auto duplicate = std::find_if(candidates.begin(), candidates.end(),
++            [&](const Hit& old) { return old.text == hit.text; });
++        if (duplicate == candidates.end()) candidates.push_back(std::move(hit));
++        else if (hit.score > duplicate->score) *duplicate = std::move(hit);
++    }
++    if (candidates.empty()) return {};
++
++    std::stable_sort(candidates.begin(), candidates.end(),
++        [](const Hit& a, const Hit& b) {
++            if (a.frame != b.frame) return a.frame < b.frame;
++            if (a.pc != b.pc) return a.pc < b.pc;
++            return a.reg < b.reg;
++        });
++    if (static_cast<int>(candidates.size()) > max_per_frame_)
++        candidates.resize(static_cast<std::size_t>(max_per_frame_));
++
++    std::string result;
++    for (const Hit& hit : candidates) {
++        if (!result.empty()) result += ". ";
++        result += hit.text;
++        recently_emitted_[hit.text] = frame_number;
++    }
++    return result;
++}
++
++}  // namespace gbarecomp
+--- a/gbarecomp/src/runtime/a11y_source_reader.h
++++ b/gbarecomp/src/runtime/a11y_source_reader.h
+@@ -0,0 +1,86 @@
++// a11y_source_reader.h — observes source text pointers passed by recompiled code.
++//
++// Many GBA games keep menu/dialogue strings in ROM and pass a pointer to a
++// renderer.  The recompiler's function-entry hook exposes R0..R3 before each
++// translated function executes, allowing accessibility to recover that source
++// text before it becomes game-specific tiles.  This complements (rather than
++// replaces) A11yTextReader's VRAM tile decoder.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <deque>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++namespace gbarecomp {
++
++extern "C" void a11y_source_fn_entry_hook(uint32_t pc);
++
++class A11ySourceTextReader {
++public:
++    A11ySourceTextReader();
++    ~A11ySourceTextReader();
++
++    A11ySourceTextReader(const A11ySourceTextReader&) = delete;
++    A11ySourceTextReader& operator=(const A11ySourceTextReader&) = delete;
++
++    // Installs a chaining function-entry hook. Existing observability hooks are
++    // preserved and invoked first. Safe to call more than once.
++    void install();
++    void uninstall();
++
++    void reload_from_environment();
++    void set_default_pcs(const uint32_t* pcs, std::size_t count);
++    void reset();
++    void set_enabled(bool enabled) { enabled_ = enabled; }
++
++    // Returns newly observed source strings for the completed frame. Empty
++    // means that the tile decoder should remain the fallback.
++    std::string observe(uint64_t frame_number);
++
++    bool installed() const { return installed_; }
++    bool tracing() const { return trace_ != nullptr; }
++
++private:
++    struct Hit {
++        uint64_t frame = 0;
++        uint32_t pc = 0;
++        uint32_t address = 0;
++        int reg = -1;
++        int score = 0;
++        bool indirect = false;
++        std::string text;
++    };
++
++    void on_function_entry(uint32_t pc);
++    bool decode_pointer(uint32_t address, std::string* out,
++                        bool* from_rom) const;
++    bool read_u32(uint32_t address, uint32_t* out) const;
++    void consider_pointer(uint32_t pc, int reg, uint32_t address,
++                          bool indirect);
++    void open_trace(const char* path);
++    bool pc_allowed(uint32_t pc) const;
++
++    bool installed_ = false;
++    bool enabled_ = false;
++    bool auto_scan_ = true;
++    bool env_pcs_supplied_ = false;
++    bool inspect_indirect_ = true;
++    int min_score_ = 90;
++    int max_per_frame_ = 8;
++    int repeat_frames_ = 180;
++    std::FILE* trace_ = nullptr;
++    std::deque<Hit> hits_;
++    std::unordered_map<std::string, uint64_t> recently_emitted_;
++    std::unordered_set<uint32_t> allowed_pcs_;
++    std::unordered_set<std::string> traced_hits_;
++    void (*previous_hook_)(uint32_t) = nullptr;
++
++    friend void a11y_source_fn_entry_hook(uint32_t pc);
++};
++
++}  // namespace gbarecomp
+--- a/gbarecomp/src/runtime/a11y_text_reader.cpp
++++ b/gbarecomp/src/runtime/a11y_text_reader.cpp
+@@ -0,0 +1,408 @@
++#include "a11y_text_reader.h"
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <cctype>
++#include <cstdlib>
++#include <cstring>
++#include <string_view>
++#include <vector>
++
++namespace gbarecomp {
++namespace {
++
++constexpr uint32_t kVramSize = 96u * 1024u;
++constexpr uint64_t kFnvOffset = UINT64_C(14695981039346656037);
++constexpr uint64_t kFnvPrime = UINT64_C(1099511628211);
++
++uint16_t rd16(const uint8_t* p, uint32_t off) {
++    return static_cast<uint16_t>(p[off]) |
++           (static_cast<uint16_t>(p[off + 1]) << 8);
++}
++
++int env_int(const char* name, int fallback, int lo, int hi) {
++    const char* s = std::getenv(name);
++    if (!s || !*s) return fallback;
++    char* end = nullptr;
++    long value = std::strtol(s, &end, 0);
++    if (!end || *end != '\0') return fallback;
++    return std::clamp(static_cast<int>(value), lo, hi);
++}
++
++std::string trim(std::string s) {
++    auto is_space = [](unsigned char c) { return std::isspace(c) != 0; };
++    while (!s.empty() && is_space(static_cast<unsigned char>(s.front())))
++        s.erase(s.begin());
++    while (!s.empty() && is_space(static_cast<unsigned char>(s.back())))
++        s.pop_back();
++    return s;
++}
++
++void append_space(std::string& out) {
++    if (!out.empty() && out.back() != ' ') out.push_back(' ');
++}
++
++bool parse_hash(std::string_view token, uint64_t* out) {
++    while (!token.empty() && std::isspace(static_cast<unsigned char>(token.front())))
++        token.remove_prefix(1);
++    while (!token.empty() && std::isspace(static_cast<unsigned char>(token.back())))
++        token.remove_suffix(1);
++    if (token.rfind("hash:", 0) == 0) token.remove_prefix(5);
++    if (token.rfind("0x", 0) == 0 || token.rfind("0X", 0) == 0)
++        token.remove_prefix(2);
++    if (token.empty() || token.size() > 16) return false;
++    uint64_t value = 0;
++    for (char c : token) {
++        value <<= 4;
++        if (c >= '0' && c <= '9') value |= static_cast<uint64_t>(c - '0');
++        else if (c >= 'a' && c <= 'f') value |= static_cast<uint64_t>(c - 'a' + 10);
++        else if (c >= 'A' && c <= 'F') value |= static_cast<uint64_t>(c - 'A' + 10);
++        else return false;
++    }
++    *out = value;
++    return true;
++}
++
++std::string unescape_value(std::string value) {
++    if (!value.empty() && value.back() == '\r') value.pop_back();
++    value = trim(value);
++    if (value == "<space>") return " ";
++    if (value == "<empty>") return "";
++    std::string out;
++    out.reserve(value.size());
++    for (std::size_t i = 0; i < value.size(); ++i) {
++        if (value[i] != '\\' || i + 1 >= value.size()) {
++            out.push_back(value[i]);
++            continue;
++        }
++        char n = value[++i];
++        if (n == 'n') out.push_back('\n');
++        else if (n == 't') out.push_back('\t');
++        else if (n == 's') out.push_back(' ');
++        else out.push_back(n);
++    }
++    return out;
++}
++
++bool text_bg_available(int mode, int bg) {
++    if (mode == 0) return bg >= 0 && bg < 4;
++    if (mode == 1) return bg == 0 || bg == 1;
++    return false;
++}
++
++void map_dimensions(int size, int* width, int* height) {
++    *width = (size == 1 || size == 3) ? 64 : 32;
++    *height = (size == 2 || size == 3) ? 64 : 32;
++}
++
++uint32_t screen_entry_offset(uint32_t map_base, int map_width,
++                             int tile_x, int tile_y) {
++    tile_x %= map_width;
++    if (tile_x < 0) tile_x += map_width;
++    const int map_height = map_width == 64 ? 64 : 32; // caller wraps y precisely later
++    (void)map_height;
++    const int block_x = tile_x / 32;
++    const int block_y = tile_y / 32;
++    const int blocks_per_row = map_width / 32;
++    const int screen_block = block_y * blocks_per_row + block_x;
++    const int local_x = tile_x & 31;
++    const int local_y = tile_y & 31;
++    return map_base + static_cast<uint32_t>(screen_block * 0x800 +
++                                            (local_y * 32 + local_x) * 2);
++}
++
++bool tile_is_blank(const uint8_t* vram, uint32_t char_base,
++                   uint16_t screen_entry, bool eight_bpp) {
++    const uint32_t tile_index = screen_entry & 0x03FFu;
++    const uint32_t bytes = eight_bpp ? 64u : 32u;
++    const uint32_t off = char_base + tile_index * bytes;
++    if (off + bytes > kVramSize) return true;
++    for (uint32_t i = 0; i < bytes; ++i) {
++        if (vram[off + i] != 0) return false;
++    }
++    return true;
++}
++
++}  // namespace
++
++uint64_t a11y_tile_signature(const uint8_t* vram, uint32_t char_base,
++                             uint16_t screen_entry, bool eight_bpp) {
++    if (!vram) return 0;
++    const uint32_t tile_index = screen_entry & 0x03FFu;
++    const bool hflip = (screen_entry & 0x0400u) != 0;
++    const bool vflip = (screen_entry & 0x0800u) != 0;
++    const uint32_t bytes = eight_bpp ? 64u : 32u;
++    const uint32_t off = char_base + tile_index * bytes;
++    if (off + bytes > kVramSize) return 0;
++
++    uint64_t hash = kFnvOffset;
++    // Include the pixel depth so a 4-bpp shape cannot collide trivially with
++    // an 8-bpp tile whose low nibbles happen to match.
++    hash ^= eight_bpp ? 8u : 4u;
++    hash *= kFnvPrime;
++    for (int display_y = 0; display_y < 8; ++display_y) {
++        const int src_y = vflip ? 7 - display_y : display_y;
++        for (int display_x = 0; display_x < 8; ++display_x) {
++            const int src_x = hflip ? 7 - display_x : display_x;
++            uint8_t pixel = 0;
++            if (eight_bpp) {
++                pixel = vram[off + static_cast<uint32_t>(src_y * 8 + src_x)];
++            } else {
++                const uint8_t packed =
++                    vram[off + static_cast<uint32_t>(src_y * 4 + src_x / 2)];
++                pixel = (src_x & 1) ? static_cast<uint8_t>(packed >> 4)
++                                    : static_cast<uint8_t>(packed & 0x0F);
++            }
++            hash ^= pixel;
++            hash *= kFnvPrime;
++        }
++    }
++    return hash;
++}
++
++A11yTextReader::A11yTextReader() {
++    reload_from_environment();
++}
++
++A11yTextReader::~A11yTextReader() {
++    if (trace_) std::fclose(trace_);
++}
++
++void A11yTextReader::open_trace(const char* path) {
++    if (trace_) {
++        std::fclose(trace_);
++        trace_ = nullptr;
++    }
++    if (!path || !*path) return;
++    trace_ = std::fopen(path, "wb");
++    if (!trace_) {
++        std::fprintf(stderr, "[a11y-reader] cannot open trace %s: %s\n",
++                     path, std::strerror(errno));
++        return;
++    }
++    std::fprintf(trace_,
++        "# KHRecomp a11y tile trace\n"
++        "# Each cell is tile_index/hash. Add a hash to the glyph map as:\n"
++        "# 0123456789ABCDEF<TAB>A\n");
++}
++
++bool A11yTextReader::load_mapping(const char* path) {
++    glyphs_.clear();
++    mapping_path_.clear();
++    if (!path || !*path) return false;
++    std::FILE* f = std::fopen(path, "rb");
++    if (!f) {
++        std::fprintf(stderr, "[a11y-reader] glyph map not found: %s\n", path);
++        mapping_path_ = path;
++        return false;
++    }
++    mapping_path_ = path;
++    char line[2048];
++    int line_no = 0;
++    while (std::fgets(line, sizeof(line), f)) {
++        ++line_no;
++        std::string s(line);
++        if (!s.empty() && s.back() == '\n') s.pop_back();
++        std::string stripped = trim(s);
++        if (stripped.empty() || stripped[0] == '#') continue;
++        std::size_t sep = s.find('\t');
++        if (sep == std::string::npos) sep = s.find('=');
++        if (sep == std::string::npos) {
++            std::fprintf(stderr, "[a11y-reader] %s:%d: expected hash<TAB>text\n",
++                         path, line_no);
++            continue;
++        }
++        uint64_t hash = 0;
++        if (!parse_hash(std::string_view(s).substr(0, sep), &hash)) {
++            std::fprintf(stderr, "[a11y-reader] %s:%d: invalid hash\n",
++                         path, line_no);
++            continue;
++        }
++        glyphs_[hash] = unescape_value(s.substr(sep + 1));
++    }
++    std::fclose(f);
++    std::fprintf(stderr, "[a11y-reader] loaded %zu glyphs from %s\n",
++                 glyphs_.size(), path);
++    return !glyphs_.empty();
++}
++
++void A11yTextReader::reload_from_environment() {
++    const char* mapping = std::getenv("GBARECOMP_A11Y_GLYPHS");
++    load_mapping(mapping);
++    stable_frames_ = env_int("GBARECOMP_A11Y_STABLE_FRAMES", 3, 1, 60);
++    min_known_tiles_ = env_int("GBARECOMP_A11Y_MIN_KNOWN", 2, 1, 1000);
++    forced_bg_ = env_int("GBARECOMP_A11Y_BG", -1, -1, 3);
++    open_trace(std::getenv("GBARECOMP_A11Y_TRACE"));
++    reset();
++}
++
++void A11yTextReader::reset() {
++    pending_text_.clear();
++    last_emitted_text_.clear();
++    pending_frames_ = 0;
++    blank_frames_ = 0;
++    last_trace_frame_ = 0;
++}
++
++A11yTextReader::Candidate A11yTextReader::decode_background(
++    const uint8_t* io, const uint8_t* vram, int bg) const {
++    Candidate result;
++    result.bg = bg;
++    if (!io || !vram || bg < 0 || bg > 3) return result;
++
++    const uint16_t disp = rd16(io, 0x000);
++    const int mode = disp & 0x7;
++    if (!text_bg_available(mode, bg) || (disp & (1u << (8 + bg))) == 0)
++        return result;
++
++    const uint16_t cnt = rd16(io, 0x008u + static_cast<uint32_t>(bg * 2));
++    const bool eight_bpp = (cnt & 0x0080u) != 0;
++    const uint32_t char_base = static_cast<uint32_t>((cnt >> 2) & 0x3) * 0x4000u;
++    const uint32_t map_base = static_cast<uint32_t>((cnt >> 8) & 0x1F) * 0x800u;
++    const int size = (cnt >> 14) & 0x3;
++    int map_width = 32;
++    int map_height = 32;
++    map_dimensions(size, &map_width, &map_height);
++
++    const uint16_t hofs = rd16(io, 0x010u + static_cast<uint32_t>(bg * 4)) & 0x01FFu;
++    const uint16_t vofs = rd16(io, 0x012u + static_cast<uint32_t>(bg * 4)) & 0x01FFu;
++    const int first_tile_x = hofs / 8;
++    const int first_tile_y = vofs / 8;
++
++    std::vector<std::string> rows;
++    rows.reserve(21);
++    // 31x21 covers the partially visible tile at a non-zero pixel scroll.
++    for (int sy = 0; sy < 21; ++sy) {
++        std::string row;
++        int gap = 0;
++        bool have_text = false;
++        for (int sx = 0; sx < 31; ++sx) {
++            int tx = (first_tile_x + sx) % map_width;
++            int ty = (first_tile_y + sy) % map_height;
++            if (tx < 0) tx += map_width;
++            if (ty < 0) ty += map_height;
++            const uint32_t entry_off = screen_entry_offset(map_base, map_width, tx, ty);
++            if (entry_off + 1 >= kVramSize) continue;
++            const uint16_t entry = rd16(vram, entry_off);
++            if (tile_is_blank(vram, char_base, entry, eight_bpp)) {
++                if (have_text) ++gap;
++                continue;
++            }
++            ++result.nonblank_tiles;
++            const uint64_t sig = a11y_tile_signature(vram, char_base, entry, eight_bpp);
++            auto it = glyphs_.find(sig);
++            if (it == glyphs_.end()) {
++                if (have_text) ++gap;
++                continue;
++            }
++            ++result.known_tiles;
++            if (have_text && gap > 0) append_space(row);
++            gap = 0;
++            row += it->second;
++            have_text = true;
++        }
++        row = trim(row);
++        if (!row.empty() && std::find(rows.begin(), rows.end(), row) == rows.end())
++            rows.push_back(std::move(row));
++    }
++
++    for (const std::string& row : rows) {
++        if (!result.text.empty()) result.text += ". ";
++        result.text += row;
++    }
++    return result;
++}
++
++A11yTextReader::Candidate A11yTextReader::decode_best_background(
++    const uint8_t* io, const uint8_t* vram) const {
++    if (forced_bg_ >= 0) return decode_background(io, vram, forced_bg_);
++    Candidate best;
++    for (int bg = 0; bg < 4; ++bg) {
++        Candidate c = decode_background(io, vram, bg);
++        if (c.known_tiles > best.known_tiles ||
++            (c.known_tiles == best.known_tiles && c.text.size() > best.text.size()))
++            best = std::move(c);
++    }
++    return best;
++}
++
++void A11yTextReader::trace_frame(const uint8_t* io, const uint8_t* vram,
++                                 uint64_t frame_number,
++                                 const Candidate& candidate) {
++    if (!trace_ || !io || !vram) return;
++    // One snapshot per second, plus immediate snapshots when decoded text
++    // changes. This stays useful without producing a multi-gigabyte log.
++    if (frame_number < last_trace_frame_ + 30 &&
++        candidate.text == pending_text_) return;
++    last_trace_frame_ = frame_number;
++
++    const uint16_t disp = rd16(io, 0x000);
++    std::fprintf(trace_, "\n--- frame=%llu DISPCNT=%04X best_bg=%d known=%d text=%s\n",
++                 static_cast<unsigned long long>(frame_number), disp,
++                 candidate.bg, candidate.known_tiles, candidate.text.c_str());
++    const int mode = disp & 7;
++    for (int bg = 0; bg < 4; ++bg) {
++        if (!text_bg_available(mode, bg) || (disp & (1u << (8 + bg))) == 0)
++            continue;
++        const uint16_t cnt = rd16(io, 0x008u + static_cast<uint32_t>(bg * 2));
++        const bool eight_bpp = (cnt & 0x0080u) != 0;
++        const uint32_t char_base = static_cast<uint32_t>((cnt >> 2) & 3) * 0x4000u;
++        const uint32_t map_base = static_cast<uint32_t>((cnt >> 8) & 0x1F) * 0x800u;
++        int map_width = 32, map_height = 32;
++        map_dimensions((cnt >> 14) & 3, &map_width, &map_height);
++        const int first_x = (rd16(io, 0x010u + static_cast<uint32_t>(bg * 4)) & 0x1FFu) / 8;
++        const int first_y = (rd16(io, 0x012u + static_cast<uint32_t>(bg * 4)) & 0x1FFu) / 8;
++        std::fprintf(trace_, "BG%d bpp=%d char=%04X map=%04X size=%dx%d\n",
++                     bg, eight_bpp ? 8 : 4, char_base, map_base,
++                     map_width, map_height);
++        for (int sy = 0; sy < 21; ++sy) {
++            for (int sx = 0; sx < 31; ++sx) {
++                const int tx = (first_x + sx) % map_width;
++                const int ty = (first_y + sy) % map_height;
++                const uint32_t off = screen_entry_offset(map_base, map_width, tx, ty);
++                if (off + 1 >= kVramSize) {
++                    std::fprintf(trace_, " ----/--------");
++                    continue;
++                }
++                const uint16_t entry = rd16(vram, off);
++                if (tile_is_blank(vram, char_base, entry, eight_bpp)) {
++                    std::fprintf(trace_, " .... /........");
++                    continue;
++                }
++                const uint64_t sig = a11y_tile_signature(vram, char_base, entry, eight_bpp);
++                std::fprintf(trace_, " %04X/%08llX", entry & 0x03FFu,
++                             static_cast<unsigned long long>(sig & 0xFFFFFFFFu));
++            }
++            std::fputc('\n', trace_);
++        }
++    }
++    std::fflush(trace_);
++}
++
++std::string A11yTextReader::observe(const uint8_t* io, const uint8_t* vram,
++                                    uint64_t frame_number) {
++    Candidate c = decode_best_background(io, vram);
++    trace_frame(io, vram, frame_number, c);
++
++    if (c.known_tiles < min_known_tiles_ || c.text.empty()) {
++        pending_text_.clear();
++        pending_frames_ = 0;
++        if (++blank_frames_ >= stable_frames_ * 2) last_emitted_text_.clear();
++        return {};
++    }
++    blank_frames_ = 0;
++    if (c.text != pending_text_) {
++        pending_text_ = c.text;
++        pending_frames_ = 1;
++        if (stable_frames_ > 1) return {};
++    } else if (pending_frames_ < stable_frames_) {
++        ++pending_frames_;
++    }
++    if (pending_frames_ < stable_frames_ || c.text == last_emitted_text_)
++        return {};
++    last_emitted_text_ = c.text;
++    return c.text;
++}
++
++}  // namespace gbarecomp
+--- a/gbarecomp/src/runtime/a11y_text_reader.h
++++ b/gbarecomp/src/runtime/a11y_text_reader.h
+@@ -0,0 +1,76 @@
++// a11y_text_reader.h — deterministic GBA text-tile observer for screen readers.
++//
++// The reader is deliberately split from Prism.  It turns visible text-mode BG
++// tiles into a stable UTF-8 string; runtime.cpp decides when/how to speak it.
++// Glyphs are identified by a hash of their 8x8 pixel shape, so games that copy
++// the same font into different tile indices still decode consistently.
++#pragma once
++
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <unordered_map>
++
++namespace gbarecomp {
++
++// FNV-1a signature of one display-oriented 8x8 tile.  hflip/vflip are the
++// screen-entry flags, not preprocessing options: the returned shape always
++// matches what the player sees.
++uint64_t a11y_tile_signature(const uint8_t* vram, uint32_t char_base,
++                             uint16_t screen_entry, bool eight_bpp);
++
++class A11yTextReader {
++public:
++    A11yTextReader();
++    ~A11yTextReader();
++
++    A11yTextReader(const A11yTextReader&) = delete;
++    A11yTextReader& operator=(const A11yTextReader&) = delete;
++
++    // Re-read GBARECOMP_A11Y_* settings. Safe to call when accessibility is
++    // toggled on, so a mapping can be edited without rebuilding the game.
++    void reload_from_environment();
++
++    // Clear debounce and repetition state without discarding the glyph map.
++    void reset();
++
++    // Observe one completed guest frame. Returns a newly stable, changed UTF-8
++    // string, or an empty string when nothing should be announced.
++    std::string observe(const uint8_t* io, const uint8_t* vram,
++                        uint64_t frame_number);
++
++    bool has_glyph_map() const { return !glyphs_.empty(); }
++    std::size_t glyph_count() const { return glyphs_.size(); }
++    const std::string& mapping_path() const { return mapping_path_; }
++
++private:
++    struct Candidate {
++        std::string text;
++        int bg = -1;
++        int known_tiles = 0;
++        int nonblank_tiles = 0;
++    };
++
++    Candidate decode_best_background(const uint8_t* io,
++                                     const uint8_t* vram) const;
++    Candidate decode_background(const uint8_t* io, const uint8_t* vram,
++                                int bg) const;
++    bool load_mapping(const char* path);
++    void open_trace(const char* path);
++    void trace_frame(const uint8_t* io, const uint8_t* vram,
++                     uint64_t frame_number, const Candidate& candidate);
++
++    std::unordered_map<uint64_t, std::string> glyphs_;
++    std::string mapping_path_;
++    std::string pending_text_;
++    std::string last_emitted_text_;
++    int pending_frames_ = 0;
++    int blank_frames_ = 0;
++    int stable_frames_ = 3;
++    int min_known_tiles_ = 2;
++    int forced_bg_ = -1;
++    std::FILE* trace_ = nullptr;
++    uint64_t last_trace_frame_ = 0;
++};
++
++}  // namespace gbarecomp
+--- a/gbarecomp/src/runtime/runtime.cpp
++++ b/gbarecomp/src/runtime/runtime.cpp
+@@ -31,6 +31,8 @@
+ #include "host_platform.h"
+ #include "host_window.h"
+ #include "a11y_prism.h"
++#include "a11y_source_reader.h"
++#include "a11y_text_reader.h"
+ #include "a11y_dump.h"
+ #include "runtime_arm.h"
+ #include "runtime_bus_bridge.h"
+@@ -1068,9 +1070,17 @@
+ bool g_a11y_enabled = false;
+ 
+ int run_game(int argc, char** argv, const RunOptions& opts) {
+-    // Diagnostics for the Fase-2 screen reader (see a11y_dump.h). No-op
+-    // unless GBARECOMP_A11Y_DUMP is set.
++    // Diagnostics and screen-reader resources are process-global in the
++    // underlying libraries. Scope them explicitly so tests/launchers can call
++    // run_game more than once without leaking a file or Prism backend.
+     a11y_dump_start();
++    struct A11yRunScope {
++        ~A11yRunScope() {
++            a11y_dump_stop();
++            a11y_shutdown();
++            g_a11y_enabled = false;
++        }
++    } a11y_run_scope;
+     // Game runners install this before entering run_game(). Clear it on every
+     // return path so a later game launched in the same process cannot call a
+     // stale game-specific copied-code dispatcher.
+@@ -1298,6 +1308,10 @@
+ 
+     gba::GbaBus bus;
+     gba::GbaPpu ppu;
++    A11yTextReader a11y_reader;
++    A11ySourceTextReader a11y_source_reader;
++    a11y_source_reader.set_default_pcs(opts.a11y_source_pcs,
++                                       opts.a11y_source_pc_count);
+     bus.set_bios(&bios);
+     bus.request_audio_shadow(args.audio_shadow);  // [audio].shadow default; env can override
+ 
+@@ -1750,6 +1764,15 @@
+     // Step C margin sidecar — gated by the WIP kill-switch (force-disabled unless
+     // GBARECOMP_WS_WIP=1) so the shipped build never arms the broken margin path.
+     if (ws_wip_enabled) ws_sidecar_init_from_env();
++
++    // Phase 2 accessibility: chain a source-text observer after any debug
++    // provenance hook so both features retain their original arguments. The
++    // observer is dormant until accessibility or its trace mode is enabled.
++    if (const char* e = std::getenv("GBARECOMP_A11Y"))
++        g_a11y_enabled = e[0] && e[0] != '0';
++    a11y_source_reader.set_enabled(g_a11y_enabled);
++    a11y_source_reader.install();
++    if (g_a11y_enabled && !a11y_active()) a11y_init();
+ 
+     // ── Recompiler exec gate ──────────────────────────────────────
+     //
+@@ -2472,6 +2495,30 @@
+     };
+ 
+     uint64_t last_presented_frame = ppu.frame_count();
++    uint64_t last_a11y_frame = ppu.frame_count();
++    auto service_a11y_frame = [&](uint64_t frame) {
++        if (frame == last_a11y_frame) return;
++        last_a11y_frame = frame;
++        a11y_dump_frame(bus.io().raw(), bus.vram_ptr(), frame);
++        if (!g_a11y_enabled) return;
++        // Prefer the original ROM/RAM string observed at a renderer call. It is
++        // language-correct and independent of font tiles. The deterministic
++        // VRAM decoder remains the fallback for generated/numeric text and for
++        // games whose renderer never receives a conventional string pointer.
++        std::string text = a11y_source_reader.observe(frame);
++        const char* source = "source";
++        if (text.empty()) {
++            text = a11y_reader.observe(bus.io().raw(), bus.vram_ptr(), frame);
++            source = "tiles";
++        }
++        if (!text.empty()) {
++            a11y_speak(text.c_str(), true);
++            std::printf("accessibility_text frame=%llu source=%s text=\"%s\"\n",
++                        static_cast<unsigned long long>(frame), source,
++                        text.c_str());
++            std::fflush(stdout);
++        }
++    };
+ 
+     // Optional frame-indexed KEYINPUT trace. Interactive discovery records
+     // every observed key-state change and flushes it immediately; strict
+@@ -2646,9 +2693,26 @@
+             if (!a11y_active()) a11y_init();
+             g_a11y_enabled = !g_a11y_enabled;
+             if (g_a11y_enabled) {
+-                a11y_speak("Accessibility mode on", false);
+-                std::printf("accessibility=on\n");
++                // Permit iterative glyph-map work without rebuilding or
++                // restarting: Shift+A always reloads the mapping and debounce
++                // settings before the first observed frame.
++                a11y_reader.reload_from_environment();
++                a11y_source_reader.reload_from_environment();
++                a11y_source_reader.set_enabled(true);
++                if (a11y_reader.has_glyph_map()) {
++                    a11y_speak("Accessibility mode on", false);
++                } else {
++                    a11y_speak(
++                        "Accessibility mode on. Source text reader enabled; tile glyph map is not configured",
++                        false);
++                }
++                std::printf("accessibility=on glyphs=%zu map=\"%s\" source_probe=%s\n",
++                            a11y_reader.glyph_count(),
++                            a11y_reader.mapping_path().c_str(),
++                            a11y_source_reader.installed() ? "on" : "off");
+             } else {
++                a11y_source_reader.set_enabled(false);
++                a11y_speak("Accessibility mode off", true);
+                 std::printf("accessibility=off\n");
+             }
+             std::fflush(stdout);
+@@ -2733,6 +2797,7 @@
+         runtime_set_frame_present_hook([&]() -> bool {
+             uint64_t frame = ppu.frame_count();
+             if (frame != last_presented_frame) {
++                service_a11y_frame(frame);
+                 const uint64_t fp_t0 = FramePhaseRing::now_ns();
+                 const bool view_changed = sync_resize_driven_view();
+                 if (ppu.has_latched_framebuffer() && !view_changed) {
+@@ -3082,6 +3147,7 @@
+                     ws_sidecar_sync_frame();
+             }
+         }
++        service_a11y_frame(ppu.frame_count());
+         if (args.window) {
+             ++dispatches_since_pump;
+             if (dispatches_since_pump >= 512) {
+@@ -3230,7 +3296,7 @@
+             ppu.render(fb.data(), bus.io().read16(0x000), bus.io().raw(),
+                        bus.vram_ptr(), bus.oam_ptr(), bus.pal_ptr());
+         }
+-        a11y_dump_frame(bus.io().raw(), bus.vram_ptr());
++        a11y_dump_frame(bus.io().raw(), bus.vram_ptr(), ppu.frame_count());
+         if (!args.dump_bmp.empty() &&
+             !write_bmp(args.dump_bmp, fb.data(), ppu.render_width(),
+                        ppu.render_height())) {
+--- a/gbarecomp/src/runtime/runtime.h
++++ b/gbarecomp/src/runtime/runtime.h
+@@ -25,6 +25,12 @@
+     const char*   builtin_game_name = nullptr;
+     const char*   builtin_rom_sha1  = nullptr;
+     std::uint32_t builtin_rom_crc32 = 0;
++
++    // Optional per-game function-entry PCs whose arguments carry source UI
++    // strings. These are a conservative default for the accessibility reader;
++    // GBARECOMP_A11Y_SOURCE_PCS overrides them for discovery/testing.
++    const std::uint32_t* a11y_source_pcs = nullptr;
++    std::size_t a11y_source_pc_count = 0;
+ 
+     // Non-null opts this game into the data-only .gbamod package catalog.
+     // Packages target this stable ID plus builtin_rom_sha1 and may activate
+--- a/gbarecomp/tests/a11y/source_reader_test.cpp
++++ b/gbarecomp/tests/a11y/source_reader_test.cpp
+@@ -0,0 +1,59 @@
++#include "a11y_source_reader.h"
++
++#include "gba_bus.h"
++#include "runtime_arm.h"
++#include "runtime_bus_bridge.h"
++
++#include <cassert>
++#include <cstdint>
++#include <cstring>
++#include <iostream>
++#include <vector>
++
++namespace {
++int g_chain_calls = 0;
++void prior_hook(uint32_t pc) {
++    assert(pc == 0x0805E924u);
++    ++g_chain_calls;
++}
++}  // namespace
++
++int main() {
++    std::vector<uint8_t> rom(0x200, 0);
++    const uint32_t text_address = 0x08000080u;
++    rom[0x20] = static_cast<uint8_t>(text_address);
++    rom[0x21] = static_cast<uint8_t>(text_address >> 8);
++    rom[0x22] = static_cast<uint8_t>(text_address >> 16);
++    rom[0x23] = static_cast<uint8_t>(text_address >> 24);
++    const char text[] = "Select a file to use.";
++    std::memcpy(rom.data() + 0x80, text, sizeof(text));
++
++    gba::GbaBus bus;
++    bus.set_rom(rom.data(), rom.size());
++    gbarecomp::set_active_bus(&bus);
++
++    constexpr uint32_t pc = 0x0805E924u;
++    g_runtime_fn_entry_hook = &prior_hook;
++    {
++        gbarecomp::A11ySourceTextReader reader;
++        reader.set_default_pcs(&pc, 1);
++        reader.set_enabled(true);
++        reader.install();
++
++        g_cpu.R[0] = 0x08000020u;  // pointer-table entry
++        g_cpu.R[1] = g_cpu.R[2] = g_cpu.R[3] = 0;
++        assert(g_runtime_fn_entry_hook != nullptr);
++        g_runtime_fn_entry_hook(pc);
++        assert(g_chain_calls == 1);
++        assert(reader.observe(0) == text);
++        assert(reader.observe(0).empty());  // repeat suppression
++
++        reader.uninstall();
++        assert(g_runtime_fn_entry_hook == &prior_hook);
++    }
++
++    g_runtime_fn_entry_hook = nullptr;
++    gbarecomp::set_active_bus(nullptr);
++    std::cout << "a11y source reader tests passed\n";
++    return 0;
++}
+--- a/gbarecomp/tests/a11y/text_reader_test.cpp
++++ b/gbarecomp/tests/a11y/text_reader_test.cpp
+@@ -0,0 +1,169 @@
++#include "a11y_text_reader.h"
++
++#include <array>
++#include <cassert>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <vector>
++
++namespace {
++
++void wr16(std::vector<uint8_t>& p, std::size_t off, uint16_t value) {
++    p[off] = static_cast<uint8_t>(value);
++    p[off + 1] = static_cast<uint8_t>(value >> 8);
++}
++
++void set_env(const char* name, const std::string& value) {
++#ifdef _WIN32
++    _putenv_s(name, value.c_str());
++#else
++    setenv(name, value.c_str(), 1);
++#endif
++}
++
++void clear_env(const char* name) {
++#ifdef _WIN32
++    _putenv_s(name, "");
++#else
++    unsetenv(name);
++#endif
++}
++
++void set_4bpp_pixel(std::vector<uint8_t>& vram, int tile, int x, int y,
++                    uint8_t value) {
++    const std::size_t off = static_cast<std::size_t>(tile) * 32u +
++                            static_cast<std::size_t>(y) * 4u + x / 2;
++    if (x & 1)
++        vram[off] = static_cast<uint8_t>((vram[off] & 0x0F) | (value << 4));
++    else
++        vram[off] = static_cast<uint8_t>((vram[off] & 0xF0) | (value & 0x0F));
++}
++
++std::filesystem::path write_map(uint64_t a, uint64_t b) {
++    const auto path = std::filesystem::temp_directory_path() /
++                      "gbarecomp_a11y_text_reader_test.tsv";
++    std::ofstream out(path, std::ios::binary | std::ios::trunc);
++    char line[128];
++    std::snprintf(line, sizeof(line), "%016llX\tA\n",
++                  static_cast<unsigned long long>(a));
++    out << line;
++    std::snprintf(line, sizeof(line), "%016llX\tB\n",
++                  static_cast<unsigned long long>(b));
++    out << line;
++    return path;
++}
++
++void configure_bg0(std::vector<uint8_t>& io, uint16_t bgcnt) {
++    wr16(io, 0x000, 1u << 8);  // mode 0 + BG0 enabled
++    wr16(io, 0x008, bgcnt);
++    wr16(io, 0x010, 0);
++    wr16(io, 0x012, 0);
++}
++
++void test_debounce_and_repeat_reset() {
++    std::vector<uint8_t> io(0x400, 0);
++    std::vector<uint8_t> vram(96 * 1024, 0);
++
++    // Two visibly distinct glyph shapes in character block 0.
++    for (int y = 1; y < 7; ++y) {
++        set_4bpp_pixel(vram, 1, 1, y, 1);
++        set_4bpp_pixel(vram, 1, 6, y, 1);
++    }
++    for (int x = 1; x < 7; ++x) {
++        set_4bpp_pixel(vram, 1, x, 1, 1);
++        set_4bpp_pixel(vram, 1, x, 4, 1);
++        set_4bpp_pixel(vram, 2, x, 1, 2);
++        set_4bpp_pixel(vram, 2, x, 6, 2);
++    }
++    for (int y = 1; y < 7; ++y)
++        set_4bpp_pixel(vram, 2, 1, y, 2);
++
++    constexpr uint32_t map_base = 16u * 0x800u;
++    configure_bg0(io, 16u << 8);
++    wr16(vram, map_base + 0, 1);
++    wr16(vram, map_base + 2, 2);
++
++    const uint64_t sig_a = gbarecomp::a11y_tile_signature(vram.data(), 0, 1, false);
++    const uint64_t sig_b = gbarecomp::a11y_tile_signature(vram.data(), 0, 2, false);
++    const auto map = write_map(sig_a, sig_b);
++    set_env("GBARECOMP_A11Y_GLYPHS", map.string());
++    set_env("GBARECOMP_A11Y_STABLE_FRAMES", "2");
++    set_env("GBARECOMP_A11Y_MIN_KNOWN", "2");
++    set_env("GBARECOMP_A11Y_BG", "0");
++
++    gbarecomp::A11yTextReader reader;
++    assert(reader.glyph_count() == 2);
++    assert(reader.observe(io.data(), vram.data(), 1).empty());
++    assert(reader.observe(io.data(), vram.data(), 2) == "AB");
++    assert(reader.observe(io.data(), vram.data(), 3).empty());
++
++    wr16(vram, map_base + 2, 1);
++    assert(reader.observe(io.data(), vram.data(), 4).empty());
++    assert(reader.observe(io.data(), vram.data(), 5) == "AA");
++
++    // Stable absence clears repetition suppression, so the same dialog can be
++    // announced again after it closes and reopens.
++    wr16(vram, map_base + 0, 0);
++    wr16(vram, map_base + 2, 0);
++    for (uint64_t f = 6; f <= 9; ++f)
++        assert(reader.observe(io.data(), vram.data(), f).empty());
++    wr16(vram, map_base + 0, 1);
++    wr16(vram, map_base + 2, 1);
++    assert(reader.observe(io.data(), vram.data(), 10).empty());
++    assert(reader.observe(io.data(), vram.data(), 11) == "AA");
++
++    std::filesystem::remove(map);
++}
++
++void test_64x32_second_screenblock() {
++    std::vector<uint8_t> io(0x400, 0);
++    std::vector<uint8_t> vram(96 * 1024, 0);
++    set_4bpp_pixel(vram, 1, 2, 2, 1);
++    set_4bpp_pixel(vram, 2, 5, 5, 2);
++    const uint64_t sig_a = gbarecomp::a11y_tile_signature(vram.data(), 0, 1, false);
++    const uint64_t sig_b = gbarecomp::a11y_tile_signature(vram.data(), 0, 2, false);
++    const auto map = write_map(sig_a, sig_b);
++    set_env("GBARECOMP_A11Y_GLYPHS", map.string());
++    set_env("GBARECOMP_A11Y_STABLE_FRAMES", "1");
++    set_env("GBARECOMP_A11Y_MIN_KNOWN", "2");
++    set_env("GBARECOMP_A11Y_BG", "0");
++
++    constexpr uint32_t map_base = 12u * 0x800u;
++    // size=1 => 64x32, with the right half in the next screenblock.
++    configure_bg0(io, static_cast<uint16_t>((12u << 8) | (1u << 14)));
++    wr16(io, 0x010, 32u * 8u);  // visible area begins at tile x=32
++    wr16(vram, map_base + 0x800u + 0, 1);
++    wr16(vram, map_base + 0x800u + 2, 2);
++
++    gbarecomp::A11yTextReader reader;
++    assert(reader.observe(io.data(), vram.data(), 1) == "AB");
++    std::filesystem::remove(map);
++}
++
++void test_display_flip_is_part_of_signature() {
++    std::vector<uint8_t> vram(96 * 1024, 0);
++    set_4bpp_pixel(vram, 1, 0, 0, 3);
++    set_4bpp_pixel(vram, 2, 7, 0, 3);
++    const uint64_t flipped =
++        gbarecomp::a11y_tile_signature(vram.data(), 0, 1u | 0x0400u, false);
++    const uint64_t mirrored =
++        gbarecomp::a11y_tile_signature(vram.data(), 0, 2u, false);
++    assert(flipped == mirrored);
++}
++
++}  // namespace
++
++int main() {
++    test_debounce_and_repeat_reset();
++    test_64x32_second_screenblock();
++    test_display_flip_is_part_of_signature();
++    clear_env("GBARECOMP_A11Y_GLYPHS");
++    clear_env("GBARECOMP_A11Y_STABLE_FRAMES");
++    clear_env("GBARECOMP_A11Y_MIN_KNOWN");
++    clear_env("GBARECOMP_A11Y_BG");
++    std::puts("a11y_text_reader_tests: ok");
++    return 0;
++}
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -16,6 +16,10 @@
+ #include "runtime.h"
+ 
+ namespace {
++
++// Verified on the pinned European ROM: this function receives a pointer-table
++// entry for the currently selected localized help/prompt string.
++constexpr std::uint32_t kA11ySourcePcs[] = {0x0805E924u};
+ 
+ void print_usage() {
+     std::printf(
+@@ -50,6 +54,9 @@
+     opts.builtin_rom_sha1   = "8db73586cdb11b3795907edebf43228dbcd3e6b2";
+     // CRC32 of the pinned EU ROM (same dump the SHA-1 above gates on).
+     opts.builtin_rom_crc32  = 0x772D97FBu;
++    opts.a11y_source_pcs = kA11ySourcePcs;
++    opts.a11y_source_pc_count =
++        sizeof(kA11ySourcePcs) / sizeof(kA11ySourcePcs[0]);
+     opts.launcher_region    = "Europe";
+     opts.launcher_game_config = "game.toml";
+ 

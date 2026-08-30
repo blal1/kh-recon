@@ -1,0 +1,11 @@
+# KHRecomp OBJ dialogue glyph map example.
+#
+# Set:
+#   GBARECOMP_A11Y_OBJ_GLYPH_MAP=accessibility/obj-glyphs.example.tsv
+#
+# Format: 0xSIGNATURE<TAB>UTF-8 text
+# External entries supplement or override the built-in KH map.
+# These three entries are already built in and are included only as examples.
+0x7023B40290E4A83F	O
+0x4A4DA46133A46D93	:
+0x10DBCEF3ACD6E6D2	—

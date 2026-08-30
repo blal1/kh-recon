@@ -1,0 +1,23 @@
+KHRecomp Phase 2 accessibility validation — 2026-08-05
+
+Build:
+  cmake --build build-linux --target KHRecomp \
+    a11y_source_reader_tests a11y_text_reader_tests -j2
+  Result: success
+
+Focused tests:
+  a11y_text_reader_tests   PASS
+  a11y_source_reader_tests PASS
+
+Deterministic integration run:
+  GBARECOMP_DEMO_INPUT=campaign GBARECOMP_A11Y=1 \
+    ./build-linux/KHRecomp --bios gbarecomp/gba_bios.bin \
+    --rom roms/khcom_eur.gba --frames 1000 --no-window game.toml
+
+Observed output:
+  accessibility_text frame=896 source=source text="Select a file to use."
+  final_pc=0x00000348 unmapped=0 io_unhandled=0 ppu_frames=1000
+
+Scope note:
+  The archive intentionally excludes build directories, ROM files and BIOS
+  files. Reuse your own verified dumps from the original working directory.

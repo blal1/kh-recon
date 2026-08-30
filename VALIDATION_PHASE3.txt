@@ -1,0 +1,80 @@
+KHRecomp Phase 3A expanded-view validation — 2026-08-05
+==========================================================
+
+Scope
+-----
+- No-BIOS HLE remains deferred and was not implemented.
+- Added KH opt-in 284x160 surface while retaining 240x160 as default.
+- Added a per-frame game-owned left/right margin policy.
+- KH policy authorizes only proven mode-0 512px text-background scenes;
+  unsupported scenes pillarbox.
+
+Build
+-----
+Linux Release build:
+  cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release \
+        -DGBARECOMP_BUILD_RECOMPILER=OFF -DBUILD_TESTING=ON
+  cmake --build build-linux --target KHRecomp -j2
+
+Result:
+  [100%] Built target KHRecomp
+
+Unit/regression tests
+---------------------
+  kh_widescreen_policy_tests: PASS
+  ppu_smoke_tests: PASS
+  presentation_layout_tests: PASS
+
+CTest subset:
+  100% tests passed, 0 tests failed out of 3
+
+Runtime validation (pinned EU ROM; ROM/BIOS not included in source package)
+--------------------------------------------------------------------------
+1. 1,000-frame native run, --view-width 240:
+   final_pc=0x00000348
+   cycles=223430270
+   ppu_frames=1000
+   failed=0
+
+2. 1,000-frame expanded run, --view-width 284:
+   final_pc=0x00000348
+   cycles=223430270
+   ppu_frames=1000
+   failed=0
+
+3. Pixel comparison:
+   - crop x=22..261 of the 284x160 BMP exactly equals the native 240x160 BMP
+   - differing bytes/pixels: 0
+   - left margin max RGB: 0
+   - right margin max RGB: 0
+
+4. Clamp validation, --view-width 999:
+   requested view 999x160 exceeds this game's validated maximum;
+   effective view=284x160, margins=22/22
+   failed=0
+
+5. 3,000-frame campaign parity:
+   Native 240x160:
+     final_pc=0x030036A0 cycles=291230927 ppu_frames=3000 failed=0
+   Expanded 284x160:
+     final_pc=0x030036A0 cycles=291230927 ppu_frames=3000 failed=0
+
+   Both modes emitted the historical MC-HP-002 watchdog once and recovered.
+   The warning is therefore not introduced by expanded view.
+
+Discovery result
+----------------
+GBARECOMP_KH_WS_TRACE=1 over 3,000 campaign frames observed only:
+- 256px enabled tilemaps
+- no-background/forced-blank states
+- affine/bitmap display modes
+
+No opening scene qualified for authentic margin rendering, so all observed
+margins correctly remained black. Full authentic KH widescreen still requires
+game-specific camera/tile-streaming/mode-1/mode-3/OBJ/culling work.
+
+Platform limitation
+-------------------
+Windows/MinGW and NVDA/Prism end-to-end validation was not available in this
+Linux environment. The implementation is standard C++20 and the Windows build
+must still be verified by the user.
