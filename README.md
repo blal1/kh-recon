@@ -72,3 +72,4 @@ MIT (see `LICENSE`). The core derives from `JRickey/gba-recomp` and
 `mstan/gbarecomp`; attribution and legal texts in `docs/NOTICE.md` and
 `gbarecomp/THIRD_PARTY_ATTRIBUTION.md`. The project is not affiliated with
 Nintendo, Square Enix or Disney.
+"# kh-recon" 
